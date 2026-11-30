@@ -102,8 +102,11 @@ class Pokedex:
         self.cache_dir = cache_dir
         self.sprite_dir = cache_dir / "sprites"
         self.item_dir = cache_dir / "items"
-        base = getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)
-        self.bundle_dir = Path(base) / "pokemon_data"
+        package = Path(__file__).resolve().parent
+        frozen_dir = getattr(sys, "_MEIPASS", None)
+        self.bundle_dir = (Path(frozen_dir) if frozen_dir else package.parent) / "pokemon_data"
+        sprites = (Path(frozen_dir) if frozen_dir else package) / "assets" / "sprites"
+        self._sprite_overrides = {path.stem: path for path in sprites.glob("*.png")}
         self.sprite_dir.mkdir(parents=True, exist_ok=True)
         self.item_dir.mkdir(parents=True, exist_ok=True)
         self.species: dict[int, Species] = {}
@@ -202,6 +205,10 @@ class Pokedex:
     def sprite_path(self, species_id: int, shiny: bool, *, fetch: bool = True) -> Path | None:
         """Prefer an animated GIF, with a matching static PNG as a fallback."""
         name = f"{species_id}{'-shiny' if shiny else ''}"
+        if (override := self._sprite_overrides.get(name)) is not None:
+            # The upstream animated Arceus variants are identical. Keep its
+            # distinct static shiny portrait available even with an old offline pack.
+            return override
         url_name = f"{'shiny/' if shiny else ''}{species_id}"
         sources = (
             (self.sprite_dir / f"{name}.gif", f"{SPRITE_BASE}/{url_name}.gif"),

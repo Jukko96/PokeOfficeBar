@@ -120,6 +120,7 @@ def main() -> int:
         "--add-data", f"{ROOT / 'README.md'}:.",
         "--add-data", f"{ROOT / 'pokeofficebar' / 'assets' / 'gift-box.png'}:assets",
         "--add-data", f"{ROOT / 'pokeofficebar' / 'assets' / 'expeditions'}:assets/expeditions",
+        "--add-data", f"{ROOT / 'pokeofficebar' / 'assets' / 'sprites'}:assets/sprites",
         # pystray and Pillow pick their backends at runtime, so PyInstaller's
         # static analysis misses them.
         "--hidden-import", "pystray._win32",

@@ -385,8 +385,11 @@ class ExpeditionCard(tk.Frame):
         except OSError:
             pass
         if self.scene is not None:
+            self._empty_scene = self.scene
             self._scene_label = tk.Label(self, image=self.scene, bg=bg, borderwidth=0)
             self._scene_label.pack(side="left", padx=(8, 10), pady=8)
+            self._shiny_badge = tk.Label(self._scene_label, text="✨", bg=bg, fg=ACCENT,
+                                        font=("Segoe UI Emoji", 8), padx=3, pady=0, borderwidth=0)
         content = tk.Frame(self, bg=bg)
         content.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=(7, 5))
         self.title = tk.Label(content, bg=bg, fg=FG, font=("Segoe UI", 10, "bold"))
@@ -415,22 +418,29 @@ class ExpeditionCard(tk.Frame):
     def show_traveler(self, app, identity: tuple[int, bool] | None) -> None:
         if self._landscape is None or identity == self._traveler:
             return
-        scene = self._landscape
-        if identity is not None:
-            sprite = app.still(*identity, 48)
-            if sprite is None:
-                return
-            figure = Image.new("RGBA", (52, 52))
-            figure.alpha_composite(sprite, dest=(2, 2))
-            outline = Image.new("RGBA", figure.size, (24, 26, 36, 0))
-            outline.putalpha(figure.getchannel("A").filter(ImageFilter.MaxFilter(3)))
-            outline.alpha_composite(figure)
-            scene = self._landscape.copy()
-            scene.alpha_composite(outline, dest=((scene.width - figure.width) // 2,
-                                                 scene.height - figure.height - 5))
+        sprite = app.still(*identity, 48) if identity is not None else None
+        if sprite is None:
+            if self._traveler is not None:
+                self.scene = self._empty_scene
+                self._scene_label.configure(image=self.scene)
+                self._shiny_badge.place_forget()
+                self._traveler = None
+            return
+        figure = Image.new("RGBA", (52, 52))
+        figure.alpha_composite(sprite, dest=(2, 2))
+        outline = Image.new("RGBA", figure.size, (24, 26, 36, 0))
+        outline.putalpha(figure.getchannel("A").filter(ImageFilter.MaxFilter(3)))
+        outline.alpha_composite(figure)
+        scene = self._landscape.copy()
+        scene.alpha_composite(outline, dest=((scene.width - figure.width) // 2,
+                                             scene.height - figure.height - 5))
         self.scene = ImageTk.PhotoImage(scene, master=self)
         self._scene_label.configure(image=self.scene)
         self._traveler = identity
+        if identity[1]:
+            self._shiny_badge.place(x=3, y=3)
+        else:
+            self._shiny_badge.place_forget()
 
     def selected(self) -> tuple[int, bool] | None:
         index = self.choice.current()
