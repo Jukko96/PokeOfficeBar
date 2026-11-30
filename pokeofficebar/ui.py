@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tkinter as tk
 import webbrowser
+from collections.abc import Iterator
 from datetime import datetime
 from dataclasses import replace
 from functools import wraps
@@ -25,7 +26,7 @@ from .app import (INCENSE_PRESETS, ROAM_OFF, ROAM_TASKBAR, WORK_TIMES,
 from .desktop import move_window, pet_window, pointer_over, prevent_activation
 from .game import (
     BERRY_POT_COUNT, BERRY_POT_PRICE, CandyUseNotice, EGG_FLOORS, EXPEDITION_DESTINATIONS,
-    RARITY_ORDER, MAX_SHINY_CHARMS, MAX_SOOTHE_BELLS,
+    EggPurchaseNotice, RARITY_ORDER, MAX_SHINY_CHARMS, MAX_SOOTHE_BELLS,
 )
 from .i18n import nature as tr_nature, rarity as tr_rarity, set_lang, t
 from .updates import RELEASES_PAGE
@@ -108,6 +109,8 @@ class SpriteView(tk.Label):
         self._frames: list[ImageTk.PhotoImage] = []
         self._walk_frames: list[ImageTk.PhotoImage] = []
         self._walk_index: int | None = None
+        self._base_frame: Image.Image | None = None
+        self._reaction_image: ImageTk.PhotoImage | None = None
         self._overlay: Image.Image | None = None
         self._index = 0
         self._job = None
@@ -144,7 +147,7 @@ class SpriteView(tk.Label):
         if key == self._key:
             return
         if species_id is None:
-            images = self.app.egg_frames(self.size, shiny=shiny)
+            images = self.app.egg_frames(self.size, shiny=shiny, companion=True)
         else:
             images = self.app.frames(species_id, shiny, self.size)
         self._key = key if images else None
@@ -152,12 +155,13 @@ class SpriteView(tk.Label):
             images = [self._squash(images[0])]
         if self.matte:
             images = [_matte(f) for f in images]
+        self._base_frame = images[0] if images else None
         poses = self._walking_poses(images[0]) if self.walking and images and not squashed else []
+        self.stop()
         self._frames = [ImageTk.PhotoImage(self._compose_overlay(frame)) for frame in images]
         self._walk_frames = [ImageTk.PhotoImage(self._compose_overlay(pose)) for pose in poses]
         self._walk_index = None
         self._index = 0
-        self.stop()
         if self._frames:
             self.configure(image=self._frames[0], text="")
             if len(self._frames) > 1:
@@ -198,13 +202,51 @@ class SpriteView(tk.Label):
             poses.append(pose)
         return poses
 
+    @staticmethod
+    def _reaction_poses(base: Image.Image, egg: bool) -> Iterator[Image.Image]:
+        box = base.getbbox()
+        if box is None:
+            return
+        left, top, right, bottom = box
+        body = base.crop(box)
+        for step in (-9, 8, -5, 0) if egg else (0.04, 0.09, 0.06, 0.02):
+            if egg:
+                sprite = body.rotate(step, expand=True)
+                y = (top + bottom - sprite.height) // 2
+            else:
+                ground = max(1, bottom - round(base.height * step))
+                sprite = body.copy()
+                sprite.thumbnail((base.width, ground), Image.Resampling.NEAREST)
+                y = ground - sprite.height
+            pose = Image.new("RGBA", base.size)
+            pose.paste(sprite, ((left + right - sprite.width) // 2, y))
+            yield pose
+
+    def react(self, *, egg: bool) -> None:
+        if self._base_frame is None or self._reaction_image is not None:
+            return
+        self.stop()
+        self._walk_index = None
+        self._show_reaction_frame(self._reaction_poses(self._base_frame, egg))
+
+    def _show_reaction_frame(self, poses: Iterator[Image.Image]) -> None:
+        pose = next(poses, None)
+        if pose is None:
+            self.configure(image=self._frames[self._index])
+            self._reaction_image = None
+            self._job = self.after(110, self._tick) if len(self._frames) > 1 else None
+            return
+        self._reaction_image = ImageTk.PhotoImage(self._compose_overlay(pose))
+        self.configure(image=self._reaction_image)
+        self._job = self.after(60, self._show_reaction_frame, poses)
+
     def _tick(self) -> None:
         self._index = (self._index + 1) % len(self._frames)
         self.configure(image=self._frames[self._index])
         self._job = self.after(110, self._tick)
 
     def advance_walk(self) -> bool:
-        if not self._walk_frames:
+        if not self._walk_frames or self._reaction_image is not None:
             return False
         if self._walk_index is None:
             self.stop()
@@ -226,6 +268,7 @@ class SpriteView(tk.Label):
         if self._job:
             self.after_cancel(self._job)
             self._job = None
+        self._reaction_image = None
 
     def destroy(self) -> None:
         self.stop()
@@ -562,10 +605,12 @@ class MainWindow(tk.Toplevel):
         self._images: list = []          # keeps PhotoImages alive
         self._dex_view = "dex"
         self._dex_page = 0
+        self._dex_rarity: str | None = None
         self._incense_status = None
         self._egg_dialog = None
         self._sale_dialog: ItemSaleDialog | None = None
         self._bag_feedback = ("", GOOD)
+        self._shop_feedback = ("", GOOD)
         self.title(t("app.title"))
         self.configure(bg=BG)
         self.geometry("520x700")
@@ -851,7 +896,9 @@ class MainWindow(tk.Toplevel):
 
     # ---- rendering -------------------------------------------------
 
-    def show(self) -> None:
+    def show(self, *, home: bool = False) -> None:
+        if home:
+            self.nb.select(self.home)
         self.deiconify()
         self.lift()
         self.focus_force()
@@ -1310,19 +1357,41 @@ class MainWindow(tk.Toplevel):
         self._dex_view = view
         self._render_pokedex()
 
+    def _set_dex_rarity(self, rarity: str | None) -> None:
+        if self._dex_rarity != rarity:
+            self._dex_rarity = rarity
+            self._dex_page = 0
+            self._render_pokedex()
+
+    def _dex_filters(self, parent, counts: dict[str, int]) -> None:
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=(6, 10))
+        for column in range(3):
+            row.columnconfigure(column, weight=1, uniform="rarity")
+        for i, rarity in enumerate((None, *RARITY_ORDER)):
+            selected = self._dex_rarity == rarity
+            label = t("dex.filter.all") if rarity is None else tr_rarity(rarity)
+            count = sum(counts.values()) if rarity is None else counts.get(rarity, 0)
+            tk.Button(
+                row, text=f"{label} {count}", command=lambda key=rarity: self._set_dex_rarity(key),
+                bg=ACCENT if selected else "#2a2d38",
+                fg="#1a1a1a" if selected else RARITY_COLOR.get(rarity, FG),
+                relief="flat", cursor="hand2", font=("Segoe UI", 9), padx=6, pady=3,
+            ).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
+
     def _render_dex_grid(self, parent) -> None:
         app, game = self.app, self.app.game
-        owned = sorted(game.pokedex)
+        species = app.dex.species
+        owned = sorted(sid for sid in game.pokedex if sid in species)
 
         counts = {}
         for sid in owned:
-            sp = app.dex.species.get(sid)
-            if sp:
-                counts[sp.rarity] = counts.get(sp.rarity, 0) + 1
+            rarity = species[sid].rarity
+            counts[rarity] = counts.get(rarity, 0) + 1
 
         tk.Label(parent, text=t("dex.title", n=len(owned)), bg=PANEL, fg=FG,
                  font=("Segoe UI", 11, "bold"), anchor="w").pack(fill="x")
-        self._rarity_chips(parent, counts)
+        self._dex_filters(parent, counts)
 
         if owned:
             bar = tk.Frame(parent, bg=PANEL)
@@ -1342,14 +1411,16 @@ class MainWindow(tk.Toplevel):
                 tk.Label(bar, text=t("dex.pin.hint"), bg=PANEL, fg=MUTED,
                          font=("Segoe UI", 8), anchor="w").pack(side="left")
 
-        if not owned:
-            tk.Label(parent, text=t("dex.empty"), bg=PANEL, fg=MUTED,
+        filtered = (owned if self._dex_rarity is None else
+                    [sid for sid in owned if species[sid].rarity == self._dex_rarity])
+        if not filtered:
+            tk.Label(parent, text=t("dex.filter.empty" if owned else "dex.empty"), bg=PANEL, fg=MUTED,
                      font=("Segoe UI", 9), anchor="w").pack(fill="x")
             return
 
-        pages = max(1, (len(owned) + DEX_PER_PAGE - 1) // DEX_PER_PAGE)
+        pages = (len(filtered) + DEX_PER_PAGE - 1) // DEX_PER_PAGE
         self._dex_page = max(0, min(self._dex_page, pages - 1))
-        page = owned[self._dex_page * DEX_PER_PAGE:(self._dex_page + 1) * DEX_PER_PAGE]
+        page = filtered[self._dex_page * DEX_PER_PAGE:(self._dex_page + 1) * DEX_PER_PAGE]
 
         # Pager first and anchored to the bottom, so a short window can never
         # push it out of reach; the grid then scrolls in whatever space is left.
@@ -1373,9 +1444,7 @@ class MainWindow(tk.Toplevel):
 
         pinned = app.config.pinned_species
         for n, sid in enumerate(page):
-            sp = app.dex.species.get(sid)
-            if not sp:
-                continue
+            sp = species[sid]
             rec = game.pokedex[sid]
             shiny = bool(rec.get("shiny"))
             is_pinned = sid == pinned
@@ -1611,7 +1680,8 @@ class MainWindow(tk.Toplevel):
         tk.Label(wrap, text=t("office.shop", balance=format(balance, ",")),
                  bg=PANEL, fg=FG, font=("Segoe UI", 11, "bold"), anchor="w").pack(
             fill="x", pady=(0, 8))
-        self.shop_msg = tk.Label(wrap, text="", bg=PANEL, fg=GOOD,
+        message, color = self._shop_feedback
+        self.shop_msg = tk.Label(wrap, text=message, bg=PANEL, fg=color,
                                  font=("Segoe UI", 9), anchor="w", wraplength=380,
                                  justify="left")
         self.shop_msg.pack(fill="x", side="bottom", pady=(8, 0))
@@ -1673,10 +1743,15 @@ class MainWindow(tk.Toplevel):
         try:
             msg = self.app.game.buy(item, self.app.game_total, expected_companion=expected_companion)
         except OSError:
-            self.shop_msg.configure(text=t("save.retry"), fg="#e0665f")
+            self._shop_feedback = (t("save.retry"), "#e0665f")
+            self.shop_msg.configure(text=self._shop_feedback[0], fg=self._shop_feedback[1])
             return
-        self.render([])
-        self.shop_msg.configure(text=msg)
+        self._shop_feedback = (msg, GOOD)
+        self.shop_msg.configure(text=msg, fg=GOOD)
+        if isinstance(msg, EggPurchaseNotice):
+            self.app.request_refresh()
+        else:
+            self.render([])
 
 
 class _Bubble(tk.Toplevel):
@@ -1700,6 +1775,102 @@ class _Bubble(tk.Toplevel):
         prevent_activation(self)
         self.deiconify()
         self.update_idletasks()
+
+
+def character_hover_text(app, identity: tuple[int | None, bool], *,
+                         traits: tuple[str, str] | None = None, use_history: bool = True) -> str:
+    sid, shiny = identity
+    if sid is None:
+        return t("egg.shiny" if shiny else "egg.name")
+    species = app.dex.species.get(sid)
+    if species is None:
+        return ""
+    if traits is None and use_history:
+        with app.game.lock:
+            for record in app.game.catch_log:
+                if bool(record.get("shiny")) == shiny and (
+                        record.get("final") == sid or sid in (record.get("line") or ())):
+                    traits = (record.get("rarity"), record.get("nature"))
+                    break
+    grade, nature = traits or (species.rarity, "")
+    if grade not in RARITY_ORDER:
+        grade = species.rarity
+    personality = tr_nature(nature) if nature else t("pet.nature.unknown")
+    spark = " \u2728" if shiny else ""
+    return f"{species.name(app.config.language)}({tr_rarity(grade)}/{personality}){spark}"
+
+
+def _place_desktop_bubbles(owner, *bubbles) -> None:
+    bubbles = [bubble for bubble in bubbles if bubble is not None]
+    if not bubbles or (window := pet_window(owner)) is None:
+        return
+    _, rect, work = window
+    height = sum(bubble.winfo_reqheight() + 6 for bubble in bubbles)
+    above_space = rect.top - work.top
+    below_space = work.bottom - rect.bottom
+    below = above_space < height and below_space > above_space
+    edge = rect.bottom if below else rect.top
+    for bubble in bubbles:
+        width, height = bubble.winfo_reqwidth(), bubble.winfo_reqheight()
+        centered = (rect.left + rect.right - width) // 2
+        x = max(work.left, min(centered, work.right - width))
+        y = edge + 6 if below else edge - height - 6
+        y = max(work.top, min(y, work.bottom - height))
+        if (position := pet_window(bubble)) is not None:
+            hwnd, current, _ = position
+            if (x, y) != (current.left, current.top):
+                move_window(hwnd, x, y)
+        edge = y + height if below else y
+
+
+class CharacterHover:
+    """Show a delayed desktop tooltip while the pointer is over a sprite."""
+
+    def __init__(self, sprite: SpriteView, read_text, place=None) -> None:
+        self.owner = sprite.master
+        self.read_text = read_text
+        self.place = place or (lambda: _place_desktop_bubbles(self.owner, self.bubble))
+        self.bubble: _Bubble | None = None
+        self._job = None
+        sprite.bind("<Enter>", self._enter)
+        sprite.bind("<Leave>", self.hide)
+
+    @property
+    def active(self) -> bool:
+        return self._job is not None or self.bubble is not None
+
+    def _enter(self, _event=None) -> None:
+        self.hide()
+        self._job = self.owner.after(350, self._show)
+
+    def _show(self) -> None:
+        self._job = None
+        text = self.read_text()
+        if text:
+            try:
+                self.bubble = _Bubble(self.owner, text)
+                self.place()
+            except tk.TclError:
+                self.hide()
+
+    def refresh(self) -> None:
+        if self.bubble is None:
+            return
+        text = self.read_text()
+        if not text:
+            self.hide()
+        elif self.bubble.label.cget("text") != text:
+            self.bubble.label.configure(text=text)
+            self.bubble.update_idletasks()
+            self.place()
+
+    def hide(self, _event=None) -> None:
+        if self._job is not None:
+            self.owner.after_cancel(self._job)
+            self._job = None
+        bubble, self.bubble = self.bubble, None
+        if bubble is not None:
+            bubble.destroy()
 
 
 class FloatingPet(tk.Toplevel):
@@ -1727,13 +1898,16 @@ class FloatingPet(tk.Toplevel):
 
         self._drag = (0, 0)
         self._moved = False
-        self._hover: _Bubble | None = None
+        self._hover = CharacterHover(self.sprite, self._hover_text, self._place_bubbles)
         self._alert: _Bubble | None = None
         self._countdown: _Bubble | None = None
+        self._reaction_bubble: _Bubble | None = None
         self._alert_job = None
+        self._reaction_timeout = None
         self._return_alert = ""
-        self._hover_job = None
         self._pressed = False
+        self._stroke_origin: tuple[int, int, float] | None = None
+        self._stroke_after = 0.0
         self._roam_mode = ROAM_OFF
         self._roam_goal: tuple[int, int] | None = None
         self._roam_target: tuple[int, int] | None = None
@@ -1746,8 +1920,8 @@ class FloatingPet(tk.Toplevel):
             widget.bind("<B1-Motion>", self._move)
             widget.bind("<ButtonRelease-1>", self._release)
             widget.bind("<Button-3>", self._menu)
-            widget.bind("<Enter>", self._hover_in)
-            widget.bind("<Leave>", self._hover_out)
+        self.sprite.bind("<Motion>", self._stroke)
+        self.sprite.bind("<Leave>", self._reset_stroke, add=True)
         self.bind("<Configure>", self._place_bubbles)
 
         self.update_idletasks()
@@ -1758,27 +1932,8 @@ class FloatingPet(tk.Toplevel):
     def _place_bubbles(self, event=None) -> None:
         if event is not None and event.widget is not self:
             return
-        bubbles = [bubble for bubble in (self._countdown, self._alert, self._hover)
-                   if bubble is not None]
-        if not bubbles or (window := pet_window(self)) is None:
-            return
-        _, rect, work = window
-        height = sum(bubble.winfo_reqheight() + 6 for bubble in bubbles)
-        above_space = rect.top - work.top
-        below_space = work.bottom - rect.bottom
-        below = above_space < height and below_space > above_space
-        edge = rect.bottom if below else rect.top
-        for bubble in bubbles:
-            width, height = bubble.winfo_reqwidth(), bubble.winfo_reqheight()
-            centered = (rect.left + rect.right - width) // 2
-            x = max(work.left, min(centered, work.right - width))
-            y = edge + 6 if below else edge - height - 6
-            y = max(work.top, min(y, work.bottom - height))
-            if (position := pet_window(bubble)) is not None:
-                hwnd, current, _ = position
-                if (x, y) != (current.left, current.top):
-                    move_window(hwnd, x, y)
-            edge = y + height if below else y
+        _place_desktop_bubbles(self, self._countdown, self._alert, self._hover.bubble,
+                               self._reaction_bubble)
 
     def _restore_position(self) -> None:
         """Put the pet back where it was dragged, or in a default corner."""
@@ -1884,25 +2039,29 @@ class FloatingPet(tk.Toplevel):
         return self.sprite.hits_overlay(event.x_root - self.sprite.winfo_rootx(),
                                         event.y_root - self.sprite.winfo_rooty())
 
-    def _press(self, event) -> None:
+    def _press(self, event) -> str:
         self._pressed = True
+        self._reset_stroke()
+        self._hover.hide()
         self._gift_pressed = self._hits_gift(event)
-        if self._gift_pressed:
-            self._close_hover()
-            return "break"
         self._drag = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
         self._moved = False
-        self._close_hover()
+        return "break"
 
-    def _move(self, event) -> None:
-        if self._gift_pressed:
+    def _move(self, event) -> str:
+        if not self._pressed or self._gift_pressed:
             return "break"
-        self._moved = True
         x = event.x_root - self._drag[0]
         y = event.y_root - self._drag[1]
+        if not self._moved and max(abs(x - self.winfo_x()), abs(y - self.winfo_y())) <= 3:
+            return "break"
+        self._moved = True
         self.geometry(f"+{x}+{y}")
+        return "break"
 
-    def _release(self, event) -> None:
+    def _release(self, event) -> str:
+        if not self._pressed:
+            return "break"
         self._pressed = False
         if self._gift_pressed:
             self._gift_pressed = False
@@ -1911,58 +2070,89 @@ class FloatingPet(tk.Toplevel):
             return "break"
         self._rest_from_roaming(monotonic())
         if not self._moved:
-            self.on_click()
-            return
+            self._click_companion()
+            return "break"
         cfg = self.app.config
         self._roam_goal = None
         if self._roam_mode == ROAM_TASKBAR:
             self._align_to_taskbar()
-            self.update_idletasks()
+        self.update_idletasks()
         cfg.pet_x, cfg.pet_y = self.winfo_x(), self.winfo_y()
         cfg.save(self.app.config_path)
+        return "break"
+
+    def _click_companion(self) -> None:
+        if not self.app.ready:
+            self.on_click()
+            return
+        egg = self.app.display_sprite()[0] is None
+        self.sprite.react(egg=egg)
+        if egg:
+            self._show_reaction("🙏")
+        else:
+            self.on_click()
+
+    def _reset_stroke(self, _event=None) -> None:
+        self._stroke_origin = None
+
+    def _stroke(self, event) -> None:
+        if self._pressed or self._hits_gift(event) or self.menu_is_open() or self._alert is not None:
+            self._reset_stroke()
+            return
+        now = monotonic()
+        x, y = event.x_root, event.y_root
+        if self._stroke_origin is None or now - self._stroke_origin[2] > 0.55:
+            self._stroke_origin = (x, y, now)
+            return
+        start_x, start_y, _ = self._stroke_origin
+        if hypot(x - start_x, y - start_y) < max(10, self.sprite.size * 0.16):
+            return
+        self._stroke_origin = (x, y, now)
+        if now >= self._stroke_after and self.app.ready and self.app.display_sprite()[0] is not None:
+            self._stroke_after = now + 1.0
+            self._show_reaction("♥")
+
+    def _show_reaction(self, symbol: str) -> None:
+        if self._alert is not None or self.menu_is_open():
+            return
+        if self._reaction_timeout is not None:
+            self.after_cancel(self._reaction_timeout)
+        if self._reaction_bubble is None:
+            self._reaction_bubble = _Bubble(self, symbol)
+        self._reaction_bubble.label.configure(text=symbol, font=("Segoe UI Emoji", 14), fg="#ff8ea9")
+        self._reaction_bubble.update_idletasks()
+        self._place_bubbles()
+        self._reaction_timeout = self.after(1200, self._clear_reaction)
+
+    def _clear_reaction(self) -> None:
+        if self._reaction_timeout is not None:
+            self.after_cancel(self._reaction_timeout)
+            self._reaction_timeout = None
+        if self._reaction_bubble is not None:
+            bubble, self._reaction_bubble = self._reaction_bubble, None
+            bubble.destroy()
+            self._place_bubbles()
 
     # ---- hover readout ---------------------------------------------
 
-    def _hover_in(self, _event=None) -> None:
-        if self.menu_is_open():
-            return
-        if self._hover_job:
-            self.after_cancel(self._hover_job)
-        self._hover_job = self.after(350, self._show_hover)
-
-    def _hover_out(self, _event=None) -> None:
-        if self._hover_job:
-            self.after_cancel(self._hover_job)
-            self._hover_job = None
-        self._close_hover()
-
-    def _show_hover(self) -> None:
-        self._hover_job = None
-        self._close_hover()
-        if not self.app.ready or self._return_alert:
-            return
-        try:
-            self._hover = _Bubble(self, self._hover_text())
-            self._place_bubbles()
-        except tk.TclError:
-            self._hover = None
-
     def _hover_text(self) -> str:
         app = self.app
-        return t("office.balance", balance=app.game.currency(app.game_total))
-
-    def _close_hover(self) -> None:
-        if self._hover is not None:
-            try:
-                self._hover.destroy()
-            except tk.TclError:
-                pass
-            self._hover = None
+        if not app.ready or self._return_alert or self._pressed or self.menu_is_open():
+            return ""
+        with app.game.lock:
+            c = app.game.companion
+            identity = app.display_sprite()
+            traits = (c.rarity, c.nature) if identity == (c.species_id, c.shiny) else None
+            description = character_hover_text(app, identity, traits=traits)
+            balance = t("office.balance", balance=app.game.currency(app.game_total))
+        return "\n".join(filter(None, (description, balance)))
 
     # ---- right-click menu ------------------------------------------
 
     def _menu(self, event) -> str:
-        self._hover_out()
+        self._hover.hide()
+        self._clear_reaction()
+        self._reset_stroke()
         self._pressed = self._gift_pressed = False
         # The tray thread owns the Windows popup and queues its selected action.
         # A Tk popup here used to destroy its own widgets inside tk_popup,
@@ -1996,7 +2186,8 @@ class FloatingPet(tk.Toplevel):
                 return
             text = self._return_alert + "\n" + text
         if expedition_return:
-            self._hover_out()
+            self._hover.hide()
+        self._clear_reaction()
         self._clear_alert()
         try:
             self._alert = _Bubble(self, text, accent=True)
@@ -2022,10 +2213,9 @@ class FloatingPet(tk.Toplevel):
 
     def destroy(self) -> None:
         self._cancel_walking()
-        if self._hover_job is not None:
-            self.after_cancel(self._hover_job)
+        self._hover.hide()
         self.sprite.stop()
-        self._close_hover()
+        self._clear_reaction()
         self._clear_alert()
         if self._countdown is not None:
             self._countdown.destroy()
@@ -2044,6 +2234,10 @@ class FloatingPet(tk.Toplevel):
             self._roam_after = monotonic()
             if mode != ROAM_OFF:
                 self._walk_job = self.after(250, self._tick_walking)
+        identity = self.app.display_sprite()
+        if self.sprite._key is not None and self.sprite._key[:2] != identity:
+            self._clear_reaction()
+            self._reset_stroke()
         size = self.app.config.pet_size
         if self.sprite.size != size:
             self.sprite.size = size
@@ -2052,7 +2246,8 @@ class FloatingPet(tk.Toplevel):
         if self.app.game.pending_gift is not None:
             self._gift_image = self.app.item_image("gift_box", 40)
         self.sprite.set_overlay(self._gift_image)
-        self.sprite.show(*self.app.display_sprite())
+        self.sprite.show(*identity)
+        self._hover.refresh()
         if mode == ROAM_TASKBAR and not self._pressed:
             self._align_to_taskbar()
         self.refresh_work_countdown()

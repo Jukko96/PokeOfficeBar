@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import threading
 from collections import OrderedDict
@@ -12,7 +11,7 @@ from datetime import datetime
 from math import ceil
 from pathlib import Path
 from queue import SimpleQueue
-from time import monotonic
+from time import monotonic, time
 
 from PIL import Image, ImageSequence
 from requests import RequestException
@@ -23,8 +22,8 @@ from .game import CandyUseNotice, Game
 from .i18n import set_lang, t
 from .persistence import atomic_json, read_json
 from .pokedata import Pokedex
-from .startup import set_startup
-from .updates import StagedUpdate, check_for_update, discard_stage, download_update
+from .startup import local_app_data, set_startup
+from .updates import UPDATE_CHECK_INTERVAL, StagedUpdate, check_for_update, discard_stage, download_update
 
 ROAM_OFF, ROAM_SCREEN, ROAM_TASKBAR = "off", "screen", "taskbar"
 INCENSE_PRESETS = {
@@ -117,14 +116,19 @@ def read_patch_notes() -> tuple[str, ...]:
     return tuple(bullets)
 
 
-_EGG_CACHE: dict[tuple[int, bool], Image.Image] = {}
-
-
-def egg_image(size: int, shiny: bool = False) -> Image.Image:
-    key = (size, shiny)
-    if key not in _EGG_CACHE:
-        _EGG_CACHE[key] = _draw_egg(size, shiny)
-    return _EGG_CACHE[key]
+def _size_companion_egg(image: Image.Image) -> Image.Image:
+    # Across the 649 species, visible pixels occupy about 35% of a fitted frame.
+    size = image.width
+    visible_pixels = sum(image.getchannel("A").histogram()[128:])
+    target_pixels = size * size * 0.35
+    if visible_pixels <= target_pixels:
+        return image
+    scaled_size = max(1, round(size * (target_pixels / visible_pixels) ** 0.5))
+    scaled = image.resize((scaled_size, scaled_size), Image.Resampling.LANCZOS)
+    centered = Image.new("RGBA", image.size)
+    margin = (size - scaled_size) // 2
+    centered.paste(scaled, (margin, margin))
+    return centered
 
 
 def _draw_egg(size: int, shiny: bool = False) -> Image.Image:
@@ -148,8 +152,7 @@ def _draw_egg(size: int, shiny: bool = False) -> Image.Image:
 
 
 def data_dir() -> Path:
-    root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    return Path(root) / "PokeOfficeBar"
+    return local_app_data() / "PokeOfficeBar"
 
 def game_data_dir() -> Path:
     """Share the existing Windows office save and sprite cache."""
@@ -290,8 +293,11 @@ class App:
         self._office_was_unlocked = False
         self.error: str | None = None
         self.startup_error = False
+        self.startup_executable: Path | None = None
         self.update_status = "checking"
         self.available_version: str | None = None
+        self._next_update_at = float("inf")
+        self._update_worker: threading.Thread | None = None
         self._staged_update: StagedUpdate | None = None
         self._update_lock = threading.Lock()
         self.listeners: list = []
@@ -380,8 +386,30 @@ class App:
         self._image_worker = threading.Thread(target=self._fetch_images,
                                               name="pokeofficebar-assets", daemon=True)
         self._image_worker.start()
-        if check_updates:
-            threading.Thread(target=self._check_release, name="pokeofficebar-version", daemon=True).start()
+        now = time()
+        self._next_update_at = now if check_updates else now + UPDATE_CHECK_INTERVAL
+        self.check_updates_if_due(now)
+
+    def check_updates_if_due(self, now: float) -> None:
+        if now < self._next_update_at or self._image_stop.is_set():
+            return
+        if self._update_worker is not None and self._update_worker.is_alive():
+            return
+        with self._update_lock:
+            if self._staged_update is not None:
+                return
+        self._next_update_at = now + UPDATE_CHECK_INTERVAL
+        self.available_version = None
+        self.update_status = "checking"
+        self._notify()
+        self._update_worker = threading.Thread(target=self._check_release,
+                                               name="pokeofficebar-version", daemon=True)
+        try:
+            self._update_worker.start()
+        except RuntimeError:
+            logging.exception("Could not start the version check")
+            self.update_status = "unavailable"
+            self._notify()
 
     def _check_release(self) -> None:
         try:
@@ -474,9 +502,10 @@ class App:
             if found and kind != "catalog":
                 self._notify()
 
-    def sync_windows_startup(self) -> None:
+    def sync_windows_startup(self, *, register: bool = True) -> None:
+        self.startup_executable = None
         try:
-            set_startup(self.config.start_with_windows)
+            self.startup_executable = set_startup(self.config.start_with_windows, register=register)
         except OSError:
             self.startup_error = True
             logging.warning("Windows startup setting could not be applied", exc_info=True)
@@ -565,18 +594,23 @@ class App:
             return []
         return [_fit(f, size) for f in raw]
 
-    def egg_frames(self, size: int, shiny: bool = False) -> list[Image.Image]:
+    def egg_frames(self, size: int, shiny: bool = False, *, companion: bool = False) -> list[Image.Image]:
         """Use the original egg sprite and retain a fallback while downloading."""
         path = self.dex.egg_sprite_path(shiny, fetch=False)
         if path is None:
             self._queue_image(("egg", shiny))
-            return [egg_image(size, shiny=shiny)]
-        cache_key = ("egg_asset", shiny, size)
+        cache_key = ("egg_asset", shiny, size, companion, path)
         if cache_key not in self._item_cache:
-            with Image.open(path) as source:
-                image = source.convert("RGBA")
-            bounds = image.getbbox()
-            self._cache_item(cache_key, _fit(image.crop(bounds) if bounds else image, size))
+            if path is None:
+                image = _draw_egg(size, shiny)
+            else:
+                with Image.open(path) as source:
+                    image = source.convert("RGBA")
+                bounds = image.getbbox()
+                image = _fit(image.crop(bounds) if bounds else image, size)
+            if companion:
+                image = _size_companion_egg(image)
+            self._cache_item(cache_key, image)
         return [self._item_cache[cache_key]]
 
     def still(self, species_id: int, shiny: bool, size: int) -> Image.Image | None:

@@ -171,6 +171,9 @@ STRINGS: dict[str, dict[str, str]] = {
     "dex.title":        {"ko": "도감 — {n}종 확인", "en": "Pokedex — {n} species seen"},
     "dex.empty":        {"ko": "아직 없습니다. 첫 알이 아직 따뜻해지는 중입니다.",
                          "en": "Nothing yet. Your first egg is still warming up."},
+    "dex.filter.all":   {"ko": "전체",        "en": "All"},
+    "dex.filter.empty": {"ko": "이 등급에서 발견한 포켓몬이 없습니다.",
+                         "en": "No Pokémon of this rarity have been seen yet."},
     "dex.log.title":    {"ko": "포획 기록 — {n}마리 키움", "en": "Catch log — {n} raised"},
     "dex.log.empty":    {"ko": "아직 졸업한 포켓몬이 없습니다.", "en": "No graduates yet."},
     "dex.pin.hint":     {"ko": "칸을 누르면 트레이 아이콘과 데스크톱 펫에 고정됩니다.",
@@ -338,6 +341,7 @@ STRINGS: dict[str, dict[str, str]] = {
     # --- tray ---
     "pet.unpin":        {"ko": "고정 해제",   "en": "Unpin"},
     "pet.hide":         {"ko": "펫 숨기기",   "en": "Hide pet"},
+    "pet.nature.unknown": {"ko": "미기록",     "en": "Unrecorded"},
     "tray.open":        {"ko": "PokeOfficeBar 열기", "en": "Open PokeOfficeBar"},
     "tray.refresh":     {"ko": "지금 새로고침",   "en": "Refresh now"},
     "tray.pet":         {"ko": "데스크톱 펫",     "en": "Floating pet"},

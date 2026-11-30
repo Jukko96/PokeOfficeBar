@@ -9,21 +9,25 @@ from threading import Thread
 import tkinter as tk
 from dataclasses import replace
 from queue import Empty, SimpleQueue
-from time import monotonic
+from time import monotonic, sleep, time
 
-from .app import App, ROAM_OFF
+from .app import App, ROAM_OFF, data_dir, game_data_dir
 from .desktop import desktop_unlocked
 from .game import ExpeditionReturnNotice
-from .startup import STARTUP_ARGUMENT
+from .startup import STARTUP_ARGUMENT, STARTUP_HANDOFF_ARGUMENT, managed_executable
 from .tray import Tray
 from .ui import FloatingPet, MainWindow
 from .update_install import (FAILED_ARGUMENT, INSTALL_ARGUMENT, RESTART_ARGUMENT,
-                             finish_restart, install_update, is_stage, launch_installer)
+                             finish_restart, install_update, is_stage, launch_executable,
+                             launch_installer)
 from .updates import discard_stage
 from .visitors import DesktopVisits
 
 
-def _claim_single_instance():
+OPEN_REQUEST = "open.request"
+
+
+def _claim_single_instance(*, wait: float = 0):
     """Return a lock handle if we are the only instance, else None.
 
     Two copies both own the save file and will overwrite each other's progress,
@@ -36,41 +40,74 @@ def _claim_single_instance():
     """
     import msvcrt
 
-    from .app import game_data_dir
-
     path = game_data_dir() / "instance.lock"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(path, "a+b")
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
-        try:
-            handle.close()
-        except (OSError, NameError):
-            pass
         return None
-    return handle
+    deadline = monotonic() + wait
+    while True:
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return handle
+        except OSError:
+            if monotonic() >= deadline:
+                handle.close()
+                return None
+            sleep(.1)
 
 
-def _run_session(root, *, from_startup: bool, restarted_from: Path | None, update_failed: bool) -> None:
-    app = App()
+def _request_open_window() -> None:
+    try:
+        folder = data_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / OPEN_REQUEST).touch()
+    except OSError:
+        logging.exception("Could not notify the running application")
+
+
+def _take_open_request(folder: Path) -> bool:
+    path = folder / OPEN_REQUEST
+    try:
+        requested_at = path.stat().st_mtime
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logging.exception("Could not read the open-window request")
+        return False
+    return time() - requested_at <= 30
+
+
+def _start_managed_copy(app: App, *, hidden: bool) -> bool:
+    target = app.startup_executable
+    if target is None or target.resolve() == Path(sys.executable).resolve():
+        return False
+    args = (STARTUP_HANDOFF_ARGUMENT, STARTUP_ARGUMENT) if hidden else (STARTUP_HANDOFF_ARGUMENT,)
+    try:
+        launch_executable(target, *args)
+    except OSError:
+        app.startup_error = True
+        logging.exception("Could not launch the installed copy")
+        return False
+    return True
+
+
+def _run_session(root, app: App, *, from_startup: bool, restarted_from: Path | None, update_failed: bool) -> None:
     if restarted_from is not None:
         app.update_status = "install_failed" if update_failed else "current"
-    elif from_startup:
-        if not app.config.start_with_windows:
-            return
-    else:
-        app.sync_windows_startup()
     window = MainWindow(root, app)
     visits = DesktopVisits(root, app, window.refresh_incense)
     state = {"pet": None, "quitting": False, "restarting": False}
     mailbox = SimpleQueue()
     jobs = {"poll": None, "office": None}
+    finishing_update = restarted_from is not None
 
     def sync_pet() -> None:
         if app.config.floating_pet and state["pet"] is None:
             state["pet"] = FloatingPet(
-                root, app, on_click=window.show,
+                root, app, on_click=lambda: window.show(home=True),
                 on_open_settings=lambda: apply([]), on_quit=quit_app,
                 on_context_menu=tray.show_menu,
                 menu_is_open=lambda: tray.menu_open,
@@ -144,6 +181,22 @@ def _run_session(root, *, from_startup: bool, restarted_from: Path | None, updat
         state["quitting"] = True
         root.quit()
 
+    def switch_to_managed() -> None:
+        if _start_managed_copy(app, hidden=not window.winfo_viewable()):
+            state["restarting"] = True
+            quit_app()
+
+    def settings_changed(_event) -> None:
+        apply([])
+        if not finishing_update:
+            switch_to_managed()
+
+    def update_restart_finished() -> None:
+        nonlocal finishing_update
+        finishing_update = False
+        if not update_failed:
+            switch_to_managed()
+
     def office_tick() -> None:
         if state["quitting"]:
             return
@@ -161,10 +214,14 @@ def _run_session(root, *, from_startup: bool, restarted_from: Path | None, updat
             logging.exception("Office timer failed")
             app.error = str(exc)
             apply([])
+        if _take_open_request(app.dir):
+            mailbox.put(("open", None))
+        app.check_updates_if_due(time())
         jobs["office"] = root.after(1000, office_tick)
 
     actions = {"open": window.show, "toggle_pet": toggle_pet, "quit": quit_app,
-               "toggle_incense": window.toggle_incense, "toggle_work_timer": toggle_work_timer}
+               "toggle_incense": window.toggle_incense, "toggle_work_timer": toggle_work_timer,
+               "update_restart_finished": update_restart_finished}
 
     def poll() -> None:
         # The native popup must close before actions can replace its menu or
@@ -193,7 +250,7 @@ def _run_session(root, *, from_startup: bool, restarted_from: Path | None, updat
             try:
                 if app.game.initialized:
                     app.game.save()
-                launch_installer(update, from_startup=from_startup)
+                launch_installer(update, start_hidden=not window.winfo_viewable())
             except OSError:
                 logging.exception("Could not start the update installer")
                 try:
@@ -217,7 +274,7 @@ def _run_session(root, *, from_startup: bool, restarted_from: Path | None, updat
                 on_toggle_work_timer=lambda: mailbox.put(("toggle_work_timer", None)))
 
     app.subscribe(lambda events: mailbox.put(("update", events)))
-    window.bind("<<SettingsChanged>>", lambda _e: apply([]))
+    window.bind("<<SettingsChanged>>", settings_changed)
     window.bind("<<PinChanged>>", lambda _e: apply([]))
     window.bind("<<IncenseChanged>>", lambda _e: visits.sync())
 
@@ -228,7 +285,11 @@ def _run_session(root, *, from_startup: bool, restarted_from: Path | None, updat
     if not from_startup:
         window.show()
     if restarted_from is not None:
-        root.after_idle(lambda: Thread(target=finish_restart, args=(restarted_from,),
+        def complete_restart() -> None:
+            finish_restart(restarted_from)
+            mailbox.put(("update_restart_finished", None))
+
+        root.after_idle(lambda: Thread(target=complete_restart,
                                        name="pokeofficebar-update-cleanup", daemon=True).start())
 
     try:
@@ -257,7 +318,7 @@ def main() -> int:
     if args[:1] == [INSTALL_ARGUMENT]:
         if len(args) < 3:
             return 1
-        return install_update(Path(args[1]).resolve(), args[2], from_startup=from_startup)
+        return install_update(Path(args[1]).resolve(), args[2], start_hidden=from_startup)
     restarted_from = None
     if args[:1] == [RESTART_ARGUMENT]:
         if len(args) < 2 or not getattr(sys, "frozen", False):
@@ -266,23 +327,39 @@ def main() -> int:
         if not is_stage(stage, Path(sys.executable).resolve()):
             return 1
         restarted_from = stage
-    lock = _claim_single_instance()
+    handoff = STARTUP_HANDOFF_ARGUMENT in args
+    lock = _claim_single_instance(wait=10 if handoff else 0)
     if lock is None:
+        if not from_startup and restarted_from is None:
+            _request_open_window()
         return 0
-    root = tk.Tk()
-    root.withdraw()
-
-    def callback_error(error_type, error, traceback):
-        logging.error("Tk callback failed", exc_info=(error_type, error, traceback))
-
-    root.report_callback_exception = callback_error
+    root = None
     try:
-        _run_session(root, from_startup=from_startup, restarted_from=restarted_from,
+        app = App()
+        if from_startup and restarted_from is None and not app.config.start_with_windows:
+            return 0
+        running_installed = (getattr(sys, "frozen", False)
+                             and Path(sys.executable).resolve() == managed_executable().resolve())
+        app.sync_windows_startup(register=not (from_startup and running_installed))
+        if restarted_from is None and _start_managed_copy(app, hidden=from_startup):
+            return 0
+
+        root = tk.Tk()
+        root.withdraw()
+
+        def callback_error(error_type, error, traceback):
+            logging.error("Tk callback failed", exc_info=(error_type, error, traceback))
+
+        root.report_callback_exception = callback_error
+        _run_session(root, app, from_startup=from_startup, restarted_from=restarted_from,
                      update_failed=FAILED_ARGUMENT in args)
         return 0
     finally:
-        root.destroy()
-        lock.close()
+        try:
+            if root is not None:
+                root.destroy()
+        finally:
+            lock.close()
 
 
 if __name__ == "__main__":

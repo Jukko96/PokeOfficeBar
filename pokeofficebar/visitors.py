@@ -9,7 +9,7 @@ from time import monotonic
 
 from .app import INCENSE_PRESETS, ROAM_TASKBAR
 from .desktop import move_window, pet_window, pointer_work_area, prevent_activation
-from .ui import SpriteView
+from .ui import CharacterHover, SpriteView, character_hover_text
 
 DITTO_IDENTITY = (132, False)
 DISGUISE_CHANCE = 0.05
@@ -33,6 +33,7 @@ class Visitor(tk.Toplevel):
         self.sprite = SpriteView(self, app, size=app.config.pet_size,
                                  matte=True, walking=True, bg="#010101")
         self.sprite.pack()
+        self._hover = CharacterHover(self.sprite, self._hover_text)
         self.sprite.set_overlay(gift)
         self._show_form()
         self.sprite.bind("<ButtonPress-1>", self._press)
@@ -59,6 +60,7 @@ class Visitor(tk.Toplevel):
                                         event.y_root - self.sprite.winfo_rooty())
 
     def _press(self, event) -> str:
+        self._hover.hide()
         if (window := pet_window(self)) is not None:
             _, rect, _ = window
             self._drag_origin = (event.x_root, event.y_root, rect.left, rect.top)
@@ -115,9 +117,20 @@ class Visitor(tk.Toplevel):
         if self._phase == "normal":
             self.walk(now)
 
+    def _shown_identity(self) -> tuple[int, bool]:
+        return DITTO_IDENTITY if self._phase in {"revealed", "found"} else self.identity
+
+    def _hover_text(self) -> str:
+        identity = self._shown_identity()
+        return character_hover_text(self.app, identity, use_history=identity == self.identity)
+
     def _show_form(self) -> None:
-        identity = DITTO_IDENTITY if self._phase in {"revealed", "found"} else self.identity
-        self.sprite.show(*identity, squashed=self._phase == "squashed")
+        self.sprite.show(*self._shown_identity(), squashed=self._phase == "squashed")
+        self._hover.refresh()
+
+    def destroy(self) -> None:
+        self._hover.hide()
+        super().destroy()
 
     def _rest(self, now: float) -> None:
         self.target = None
@@ -133,6 +146,9 @@ class Visitor(tk.Toplevel):
         return work.left, work.top, right, bottom
 
     def walk(self, now):
+        if self._hover.active:
+            self.sprite.resume_idle()
+            return
         if self._drag_origin is not None or now < self.walk_at or (window := pet_window(self)) is None:
             return
         hwnd, rect, work = window

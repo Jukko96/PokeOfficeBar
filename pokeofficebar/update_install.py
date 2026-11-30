@@ -23,18 +23,18 @@ def is_stage(directory: Path, executable: Path) -> bool:
             and directory.name.startswith(stage_prefix(executable)))
 
 
-def _launch(executable: Path, *arguments: str) -> Popen:
+def launch_executable(executable: Path, *arguments: str) -> Popen:
     # A one-file child that outlives this process needs its own unpacked runtime.
     return Popen([str(executable), *arguments],
                  env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
 
 
-def launch_installer(update: StagedUpdate, *, from_startup: bool) -> None:
+def launch_installer(update: StagedUpdate, *, start_hidden: bool) -> None:
     executable = Path(sys.executable).resolve()
     helper = update.directory / "installer.exe"
     copyfile(executable, helper)
-    startup = [STARTUP_ARGUMENT] if from_startup else []
-    _launch(helper, INSTALL_ARGUMENT, str(executable), update.digest, *startup)
+    startup = [STARTUP_ARGUMENT] if start_hidden else []
+    launch_executable(helper, INSTALL_ARGUMENT, str(executable), update.digest, *startup)
 
 
 def _replace(source: Path, executable: Path) -> None:
@@ -53,7 +53,7 @@ def _replace(source: Path, executable: Path) -> None:
             sleep(.2)
 
 
-def install_update(executable: Path, digest: str, *, from_startup: bool) -> int:
+def install_update(executable: Path, digest: str, *, start_hidden: bool) -> int:
     helper = Path(sys.executable).resolve()
     directory = helper.parent
     if (not getattr(sys, "frozen", False) or helper.name != "installer.exe"
@@ -64,7 +64,7 @@ def install_update(executable: Path, digest: str, *, from_startup: bool) -> int:
     previous = directory / "previous.exe"
     ready = directory / "ready"
     arguments = [RESTART_ARGUMENT, str(directory)]
-    if from_startup:
+    if start_hidden:
         arguments.append(STARTUP_ARGUMENT)
     replaced = False
     try:
@@ -74,7 +74,7 @@ def install_update(executable: Path, digest: str, *, from_startup: bool) -> int:
         copyfile(executable, previous)
         _replace(candidate, executable)
         replaced = True
-        child = _launch(executable, *arguments)
+        child = launch_executable(executable, *arguments)
         deadline = monotonic() + 45
         while not ready.is_file():
             if child.poll() is not None:
@@ -93,7 +93,7 @@ def install_update(executable: Path, digest: str, *, from_startup: bool) -> int:
         try:
             if replaced:
                 _replace(previous, executable)
-            _launch(executable, *arguments, FAILED_ARGUMENT)
+            launch_executable(executable, *arguments, FAILED_ARGUMENT)
         except OSError:
             logging.exception("Could not restart the previous version; backup path: %s", previous)
         return 1

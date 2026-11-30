@@ -18,6 +18,7 @@ from . import __version__
 RELEASES_PAGE = "https://github.com/Jukko96/PokeOfficeBar/releases"
 RELEASE_API = "https://api.github.com/repos/Jukko96/PokeOfficeBar/releases/latest"
 ASSET_NAME = "PokeOfficeBar.exe"
+UPDATE_CHECK_INTERVAL = 6 * 60 * 60
 MAX_ASSET_SIZE = 256 * 1024 * 1024
 SCS_64BIT_BINARY = 6
 DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com",
@@ -42,7 +43,7 @@ def stage_prefix(executable: Path) -> str:
     return f".{executable.name}.update-"
 
 
-def _version_tuple(tag: str) -> tuple[int, ...] | None:
+def version_tuple(tag: str) -> tuple[int, ...] | None:
     match = re.fullmatch(r"v?([0-9]{1,8})\.([0-9]{1,8})\.([0-9]{1,8})", tag)
     return tuple(int(part) for part in match.groups()) if match else None
 
@@ -62,8 +63,8 @@ def check_for_update() -> Release | None:
     if not isinstance(release, dict):
         raise ValueError("Unexpected GitHub release response")
     tag = release.get("tag_name")
-    current = _version_tuple(__version__)
-    latest = _version_tuple(tag) if isinstance(tag, str) else None
+    current = version_tuple(__version__)
+    latest = version_tuple(tag) if isinstance(tag, str) else None
     if current is None or latest is None:
         raise ValueError("Unrecognized release version")
     if (release.get("draft") or release.get("prerelease") or latest <= current):

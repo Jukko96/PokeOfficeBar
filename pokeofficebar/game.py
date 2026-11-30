@@ -153,6 +153,10 @@ class CandyUseNotice(str):
     """A committed candy use and any growth milestones it triggered."""
 
 
+class EggPurchaseNotice(str):
+    """Confirmation that a purchased egg replaced the current companion."""
+
+
 class SaveUnreadable(Exception):
     """The save exists but could not be parsed.
 
@@ -992,7 +996,7 @@ class Game:
         else:
             floor = EGG_FLOORS.get(item)
             self.companion = self._new_egg(total_points, floor)
-            msg = t("ev.egg_bought", item=t(f"item.{item}"))
+            msg = EggPurchaseNotice(t("ev.egg_bought", item=t(f"item.{item}")))
         self.save()
         return msg
 
