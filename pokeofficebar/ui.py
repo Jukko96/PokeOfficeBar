@@ -12,7 +12,7 @@ import webbrowser
 from collections.abc import Iterator
 from datetime import datetime
 from dataclasses import replace
-from functools import wraps
+from functools import lru_cache, wraps
 from math import ceil, hypot
 from random import randint, uniform
 from time import monotonic
@@ -37,6 +37,7 @@ FG = "#e8e8ef"
 MUTED = "#9aa0b0"
 ACCENT = "#f2b544"
 GOOD = "#5ad18b"
+TRANSPARENT_PET_BG = "#010101"
 
 RARITY_COLOR = {
     "Common": "#8d93a3",
@@ -94,6 +95,12 @@ def _matte(img, threshold: int = 128):
     out = img.copy()
     out.putalpha(alpha)
     return out
+
+
+@lru_cache(maxsize=3)
+def _indicator_image(name: str) -> Image.Image:
+    with Image.open(asset_dir() / "indicators" / f"{name}.png") as image:
+        return image.convert("RGBA")
 
 
 class SpriteView(tk.Label):
@@ -388,8 +395,6 @@ class ExpeditionCard(tk.Frame):
             self._empty_scene = self.scene
             self._scene_label = tk.Label(self, image=self.scene, bg=bg, borderwidth=0)
             self._scene_label.pack(side="left", padx=(8, 10), pady=8)
-            self._shiny_badge = tk.Label(self._scene_label, text="✨", bg=bg, fg=ACCENT,
-                                        font=("Segoe UI Emoji", 8), padx=3, pady=0, borderwidth=0)
         content = tk.Frame(self, bg=bg)
         content.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=(7, 5))
         self.title = tk.Label(content, bg=bg, fg=FG, font=("Segoe UI", 10, "bold"))
@@ -423,7 +428,6 @@ class ExpeditionCard(tk.Frame):
             if self._traveler is not None:
                 self.scene = self._empty_scene
                 self._scene_label.configure(image=self.scene)
-                self._shiny_badge.place_forget()
                 self._traveler = None
             return
         figure = Image.new("RGBA", (52, 52))
@@ -434,13 +438,11 @@ class ExpeditionCard(tk.Frame):
         scene = self._landscape.copy()
         scene.alpha_composite(outline, dest=((scene.width - figure.width) // 2,
                                              scene.height - figure.height - 5))
+        if identity[1]:
+            scene.alpha_composite(_indicator_image("shiny"), dest=(3, 3))
         self.scene = ImageTk.PhotoImage(scene, master=self)
         self._scene_label.configure(image=self.scene)
         self._traveler = identity
-        if identity[1]:
-            self._shiny_badge.place(x=3, y=3)
-        else:
-            self._shiny_badge.place_forget()
 
     def selected(self) -> tuple[int, bool] | None:
         index = self.choice.current()
@@ -1787,6 +1789,32 @@ class _Bubble(tk.Toplevel):
         self.update_idletasks()
 
 
+class _ReactionIcon(tk.Toplevel):
+    """Float a PNG over the pet with a transparent window background."""
+
+    def __init__(self, master, name: str) -> None:
+        super().__init__(master, bg=TRANSPARENT_PET_BG)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-transparentcolor", TRANSPARENT_PET_BG)
+        self.label = tk.Label(self, bg=TRANSPARENT_PET_BG, bd=0, highlightthickness=0)
+        self.label.pack()
+        self._name = None
+        self.show_icon(name)
+        prevent_activation(self)
+        self.deiconify()
+        self.update_idletasks()
+
+    def show_icon(self, name: str) -> None:
+        if self._name == name:
+            return
+        self._name = name
+        self.image = ImageTk.PhotoImage(_indicator_image(name), master=self)
+        self.label.configure(image=self.image)
+        self.update_idletasks()
+
+
 def character_hover_text(app, identity: tuple[int | None, bool], *,
                          traits: tuple[str, str] | None = None, use_history: bool = True) -> str:
     sid, shiny = identity
@@ -1897,11 +1925,11 @@ class FloatingPet(tk.Toplevel):
         self.menu_is_open = menu_is_open or (lambda: False)
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.configure(bg="#010101")
-        self.attributes("-transparentcolor", "#010101")
+        self.configure(bg=TRANSPARENT_PET_BG)
+        self.attributes("-transparentcolor", TRANSPARENT_PET_BG)
 
         self.sprite = SpriteView(self, app, size=app.config.pet_size,
-                                 matte=True, walking=True, bg="#010101")
+                                 matte=True, walking=True, bg=TRANSPARENT_PET_BG)
         self.sprite.pack()
         self._gift_image: Image.Image | None = None
         self._gift_pressed = False
@@ -1911,7 +1939,7 @@ class FloatingPet(tk.Toplevel):
         self._hover = CharacterHover(self.sprite, self._hover_text, self._place_bubbles)
         self._alert: _Bubble | None = None
         self._countdown: _Bubble | None = None
-        self._reaction_bubble: _Bubble | None = None
+        self._reaction_icon: _ReactionIcon | None = None
         self._alert_job = None
         self._reaction_timeout = None
         self._return_alert = ""
@@ -1943,7 +1971,7 @@ class FloatingPet(tk.Toplevel):
         if event is not None and event.widget is not self:
             return
         _place_desktop_bubbles(self, self._countdown, self._alert, self._hover.bubble,
-                               self._reaction_bubble)
+                               self._reaction_icon)
 
     def _restore_position(self) -> None:
         """Put the pet back where it was dragged, or in a default corner."""
@@ -2098,7 +2126,7 @@ class FloatingPet(tk.Toplevel):
         egg = self.app.display_sprite()[0] is None
         self.sprite.react(egg=egg)
         if egg:
-            self._show_reaction("🙏")
+            self._show_reaction("prayer")
         else:
             self.on_click()
 
@@ -2120,17 +2148,17 @@ class FloatingPet(tk.Toplevel):
         self._stroke_origin = (x, y, now)
         if now >= self._stroke_after and self.app.ready and self.app.display_sprite()[0] is not None:
             self._stroke_after = now + 1.0
-            self._show_reaction("♥")
+            self._show_reaction("heart")
 
-    def _show_reaction(self, symbol: str) -> None:
+    def _show_reaction(self, name: str) -> None:
         if self._alert is not None or self.menu_is_open():
             return
         if self._reaction_timeout is not None:
             self.after_cancel(self._reaction_timeout)
-        if self._reaction_bubble is None:
-            self._reaction_bubble = _Bubble(self, symbol)
-        self._reaction_bubble.label.configure(text=symbol, font=("Segoe UI Emoji", 14), fg="#ff8ea9")
-        self._reaction_bubble.update_idletasks()
+        if self._reaction_icon is None:
+            self._reaction_icon = _ReactionIcon(self, name)
+        else:
+            self._reaction_icon.show_icon(name)
         self._place_bubbles()
         self._reaction_timeout = self.after(1200, self._clear_reaction)
 
@@ -2138,9 +2166,9 @@ class FloatingPet(tk.Toplevel):
         if self._reaction_timeout is not None:
             self.after_cancel(self._reaction_timeout)
             self._reaction_timeout = None
-        if self._reaction_bubble is not None:
-            bubble, self._reaction_bubble = self._reaction_bubble, None
-            bubble.destroy()
+        if self._reaction_icon is not None:
+            icon, self._reaction_icon = self._reaction_icon, None
+            icon.destroy()
             self._place_bubbles()
 
     # ---- hover readout ---------------------------------------------
