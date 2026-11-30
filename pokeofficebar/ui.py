@@ -1769,7 +1769,7 @@ class MainWindow(tk.Toplevel):
 class _Bubble(tk.Toplevel):
     """A small popup anchored to the pet."""
 
-    def __init__(self, master, text: str, accent: bool = False) -> None:
+    def __init__(self, master, text: str, accent: bool = False, *, centered: bool = False) -> None:
         super().__init__(master)
         self.withdraw()
         self.overrideredirect(True)
@@ -1780,7 +1780,8 @@ class _Bubble(tk.Toplevel):
         self.label = tk.Label(
             frame, text=text, bg=BG, fg=ACCENT if accent else FG,
             font=("Segoe UI", 9, "bold" if accent else "normal"),
-            justify="left", anchor="w", padx=10, pady=6, wraplength=320 if accent else 0,
+            justify="center" if centered else "left", anchor="center" if centered else "w",
+            padx=10, pady=6, wraplength=320 if accent else 0,
         )
         self.label.pack(padx=1, pady=1)
         self.update_idletasks()
@@ -1886,7 +1887,7 @@ class CharacterHover:
         text = self.read_text()
         if text:
             try:
-                self.bubble = _Bubble(self.owner, text)
+                self.bubble = _Bubble(self.owner, text, centered=True)
                 self.place()
             except tk.TclError:
                 self.hide()
@@ -1928,8 +1929,8 @@ class FloatingPet(tk.Toplevel):
         self.configure(bg=TRANSPARENT_PET_BG)
         self.attributes("-transparentcolor", TRANSPARENT_PET_BG)
 
-        self.sprite = SpriteView(self, app, size=app.config.pet_size,
-                                 matte=True, walking=True, bg=TRANSPARENT_PET_BG)
+        self.sprite = SpriteView(self, app, size=app.config.pet_size, matte=True, walking=True,
+                                 bg=TRANSPARENT_PET_BG, cursor="hand2")
         self.sprite.pack()
         self._gift_image: Image.Image | None = None
         self._gift_pressed = False
@@ -1945,6 +1946,7 @@ class FloatingPet(tk.Toplevel):
         self._return_alert = ""
         self._pressed = False
         self._stroke_origin: tuple[int, int, float] | None = None
+        self._stroke_direction: tuple[int, int] | None = None
         self._stroke_after = 0.0
         self._roam_mode = ROAM_OFF
         self._roam_goal: tuple[int, int] | None = None
@@ -2132,6 +2134,7 @@ class FloatingPet(tk.Toplevel):
 
     def _reset_stroke(self, _event=None) -> None:
         self._stroke_origin = None
+        self._stroke_direction = None
 
     def _stroke(self, event) -> None:
         if self._pressed or self._hits_gift(event) or self.menu_is_open() or self._alert is not None:
@@ -2139,13 +2142,20 @@ class FloatingPet(tk.Toplevel):
             return
         now = monotonic()
         x, y = event.x_root, event.y_root
-        if self._stroke_origin is None or now - self._stroke_origin[2] > 0.55:
+        if self._stroke_origin is None or now - self._stroke_origin[2] > 0.8:
             self._stroke_origin = (x, y, now)
+            self._stroke_direction = None
             return
         start_x, start_y, _ = self._stroke_origin
-        if hypot(x - start_x, y - start_y) < max(10, self.sprite.size * 0.16):
+        dx, dy = x - start_x, y - start_y
+        if hypot(dx, dy) < max(9, self.sprite.size * 0.20):
             return
         self._stroke_origin = (x, y, now)
+        previous = self._stroke_direction
+        self._stroke_direction = (dx, dy)
+        if previous is None or dx * previous[0] + dy * previous[1] >= 0:
+            return
+        self._reset_stroke()
         if now >= self._stroke_after and self.app.ready and self.app.display_sprite()[0] is not None:
             self._stroke_after = now + 1.0
             self._show_reaction("heart")
@@ -2181,9 +2191,7 @@ class FloatingPet(tk.Toplevel):
             c = app.game.companion
             identity = app.display_sprite()
             traits = (c.rarity, c.nature) if identity == (c.species_id, c.shiny) else None
-            description = character_hover_text(app, identity, traits=traits)
-            balance = t("office.balance", balance=app.game.currency(app.game_total))
-        return "\n".join(filter(None, (description, balance)))
+            return character_hover_text(app, identity, traits=traits)
 
     # ---- right-click menu ------------------------------------------
 
