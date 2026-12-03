@@ -380,6 +380,8 @@ class ExpeditionScene(tk.Canvas):
     HEIGHT = 112
     WALKER_SIZE = 54
     TICK_MS = 50
+    # Teddiursa, Mawile, Victini, Gothita, and Mandibuzz.
+    RIGHT_FACING_SPECIES = frozenset({216, 303, 494, 574, 630})
 
     def __init__(self, master, key: str) -> None:
         super().__init__(master, width=1, height=self.HEIGHT, bg="#202633",
@@ -445,6 +447,8 @@ class ExpeditionScene(tk.Canvas):
         if identity is not None and not self._poses:
             sprite = app.still(*identity, self.WALKER_SIZE)
             if sprite is not None and (bounds := sprite.getbbox()) is not None:
+                if identity[0] in self.RIGHT_FACING_SPECIES:
+                    sprite = ImageOps.mirror(sprite)
                 for pose in SpriteView._walking_poses(sprite):
                     outline = Image.new("RGBA", pose.size, (24, 26, 36, 0))
                     outline.putalpha(pose.getchannel("A").filter(ImageFilter.MaxFilter(3)))
