@@ -376,32 +376,134 @@ class BerryPotCard(tk.Frame):
                               fg="#1a1a1a" if enabled else MUTED)
 
 
+class ExpeditionScene(tk.Canvas):
+    HEIGHT = 112
+    WALKER_SIZE = 54
+    TICK_MS = 50
+
+    def __init__(self, master, key: str) -> None:
+        super().__init__(master, width=1, height=self.HEIGHT, bg="#202633",
+                         borderwidth=0, highlightthickness=0)
+        folder = asset_dir() / "expeditions"
+        self._landscape = None
+        for path in (folder / f"{key}-trail.png", folder / f"{key}.png"):
+            try:
+                with Image.open(path) as image:
+                    image = image.convert("RGB")
+                    size = (max(self.HEIGHT * 2, round(image.width * self.HEIGHT / image.height)), self.HEIGHT)
+                    strip = ImageOps.fit(image, size, Image.Resampling.BOX, centering=(0.5, 0.8))
+                # Mirroring the return half joins identical edge columns at both seams.
+                tile = Image.new("RGB", (strip.width * 2, self.HEIGHT))
+                tile.paste(strip, (0, 0))
+                tile.paste(ImageOps.mirror(strip), (strip.width, 0))
+                self._landscape = ImageTk.PhotoImage(tile, master=self)
+                break
+            except OSError:
+                continue
+
+        self._tiles: list[int] = []
+        self._offset = 0
+        self._frame = 0
+        self._job = None
+        self._traveler: tuple[int, bool] | None = None
+        self._paused = False
+        self._poses: list[ImageTk.PhotoImage] = []
+        self._foot_y = round(self.HEIGHT * 0.80)
+        self._walker = self.create_image(0, 0, anchor="s", state="hidden")
+        self._shiny = ImageTk.PhotoImage(_indicator_image("shiny"), master=self)
+        self._badge = self.create_image(8, 8, anchor="nw", image=self._shiny, state="hidden")
+        self.bind("<Configure>", self._resize)
+        self.bind("<Map>", self._sync_animation)
+        self.bind("<Unmap>", self._stop)
+
+    def _resize(self, event) -> None:
+        if self._landscape is not None:
+            count = ceil(event.width / self._landscape.width()) + 1
+            for _ in range(len(self._tiles), count):
+                self._tiles.append(self.create_image(0, 0, anchor="nw", image=self._landscape,
+                                                     tags="landscape"))
+            for item in self._tiles[count:]:
+                self.delete(item)
+            del self._tiles[count:]
+            self.tag_lower("landscape")
+            self._place_background()
+        self.coords(self._walker, round(event.width * 0.43), self._foot_y)
+
+    def _place_background(self) -> None:
+        if self._landscape is not None:
+            for index, item in enumerate(self._tiles):
+                self.coords(item, index * self._landscape.width() - self._offset, 0)
+
+    def show_traveler(self, app, identity: tuple[int, bool] | None) -> None:
+        if identity != self._traveler:
+            self._traveler = identity
+            self.itemconfigure(self._walker, image="", state="hidden")
+            self._poses = []
+            self._offset = self._frame = 0
+            self.itemconfigure(self._badge, state="normal" if identity and identity[1] else "hidden")
+            self._place_background()
+        if identity is not None and not self._poses:
+            sprite = app.still(*identity, self.WALKER_SIZE)
+            if sprite is not None and (bounds := sprite.getbbox()) is not None:
+                for pose in SpriteView._walking_poses(sprite):
+                    outline = Image.new("RGBA", pose.size, (24, 26, 36, 0))
+                    outline.putalpha(pose.getchannel("A").filter(ImageFilter.MaxFilter(3)))
+                    outline.alpha_composite(pose)
+                    self._poses.append(ImageTk.PhotoImage(outline, master=self))
+                self._foot_y = round(self.HEIGHT * 0.80) + sprite.height - bounds[3]
+                self.coords(self._walker, round(self.winfo_width() * 0.43), self._foot_y)
+                if self._poses:
+                    self.itemconfigure(self._walker, image=self._poses[0], state="normal")
+        self.set_paused(app.office_paused)
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = paused
+        self._sync_animation()
+
+    def _sync_animation(self, _event=None) -> None:
+        if self._traveler is None or self._paused or not self.winfo_viewable():
+            self._stop()
+        elif self._job is None:
+            self._job = self.after(self.TICK_MS, self._animate)
+
+    def _animate(self) -> None:
+        self._job = None
+        if self._traveler is None or self._paused or not self.winfo_viewable():
+            return
+        if self._landscape is not None:
+            self._offset = (self._offset - 1) % self._landscape.width()
+            self._place_background()
+        if self._poses:
+            self._frame = (self._frame + 1) % (len(self._poses) * 3)
+            if self._frame % 3 == 0:
+                self.itemconfigure(self._walker, image=self._poses[self._frame // 3])
+        self._sync_animation()
+
+    def _stop(self, _event=None) -> None:
+        if self._job is not None:
+            self.after_cancel(self._job)
+            self._job = None
+
+    def destroy(self) -> None:
+        self._stop()
+        super().destroy()
+
+
 class ExpeditionCard(tk.Frame):
     def __init__(self, master, key, destination, send, claim):
         bg = "#23262f"
         super().__init__(master, bg=bg)
         self.options: list[tuple[int, bool]] = []
         self.reward_pending = False
-        self.scene = None
-        self._landscape = None
-        self._traveler = None
-        try:
-            with Image.open(asset_dir() / "expeditions" / f"{key}.png") as image:
-                self._landscape = ImageOps.fit(image.convert("RGBA"), (84, 84), Image.Resampling.BOX)
-                self.scene = ImageTk.PhotoImage(self._landscape, master=self)
-        except OSError:
-            pass
-        if self.scene is not None:
-            self._empty_scene = self.scene
-            self._scene_label = tk.Label(self, image=self.scene, bg=bg, borderwidth=0)
-            self._scene_label.pack(side="left", padx=(8, 10), pady=8)
         content = tk.Frame(self, bg=bg)
-        content.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=(7, 5))
+        content.pack(fill="both", expand=True, padx=10, pady=(8, 7))
         self.title = tk.Label(content, bg=bg, fg=FG, font=("Segoe UI", 10, "bold"))
         self.title.pack(anchor="w")
         self.details = tk.Label(content, bg=bg, fg=RARITY_COLOR[destination.rarity],
-                                font=("Segoe UI", 8), wraplength=270, justify="left")
+                                font=("Segoe UI", 8), wraplength=365, justify="left")
         self.details.pack(anchor="w")
+        self.scene = ExpeditionScene(content, key)
+        self.scene.pack(fill="x", pady=(6, 3))
         controls = tk.Frame(content, bg=bg)
         controls.pack(fill="x", pady=(5, 0))
         self.choice = ttk.Combobox(controls, style="Poke.TCombobox", state="disabled", width=16, height=9)
@@ -417,32 +519,8 @@ class ExpeditionCard(tk.Frame):
         self.send.configure(width=0, padx=8)
         self.send.pack(side="right")
         self.status = tk.Label(content, bg=bg, fg=GOOD, font=("Segoe UI", 8),
-                               wraplength=270, justify="left")
+                               wraplength=365, justify="left")
         self.status.pack(anchor="w", pady=(2, 0))
-
-    def show_traveler(self, app, identity: tuple[int, bool] | None) -> None:
-        if self._landscape is None or identity == self._traveler:
-            return
-        sprite = app.still(*identity, 48) if identity is not None else None
-        if sprite is None:
-            if self._traveler is not None:
-                self.scene = self._empty_scene
-                self._scene_label.configure(image=self.scene)
-                self._traveler = None
-            return
-        figure = Image.new("RGBA", (52, 52))
-        figure.alpha_composite(sprite, dest=(2, 2))
-        outline = Image.new("RGBA", figure.size, (24, 26, 36, 0))
-        outline.putalpha(figure.getchannel("A").filter(ImageFilter.MaxFilter(3)))
-        outline.alpha_composite(figure)
-        scene = self._landscape.copy()
-        scene.alpha_composite(outline, dest=((scene.width - figure.width) // 2,
-                                             scene.height - figure.height - 5))
-        if identity[1]:
-            scene.alpha_composite(_indicator_image("shiny"), dest=(3, 3))
-        self.scene = ImageTk.PhotoImage(scene, master=self)
-        self._scene_label.configure(image=self.scene)
-        self._traveler = identity
 
     def selected(self) -> tuple[int, bool] | None:
         index = self.choice.current()
@@ -1117,11 +1195,17 @@ class MainWindow(tk.Toplevel):
         self._expedition_history_snapshot = None
         self._expedition_tabs.bind("<<NotebookTabChanged>>", lambda _event: self._refresh_expedition_status())
         self._expedition_cards = {}
+
+        def scroll_scene(event):
+            inner.master.yview_scroll(-(event.delta // 120), "units")
+            return "break"
+
         for key, destination in EXPEDITION_DESTINATIONS.items():
             card = ExpeditionCard(inner, key, destination,
                                   lambda identity, key=key: self._send_expedition(key, identity),
                                   lambda key=key: self._claim_expedition(key))
             card.pack(fill="x", pady=3, padx=(0, 4))
+            card.scene.bind("<MouseWheel>", scroll_scene)
             self._expedition_cards[key] = card
         self._refresh_expeditions()
 
@@ -1137,8 +1221,9 @@ class MainWindow(tk.Toplevel):
         game = self.app.game
         self._expedition_cooling = game.expedition_resting_species()
         roster = sorted(
-            (f"{self._expedition_name(*identity)} · {tr_rarity(grade)}", identity, RARITY_ORDER.index(grade))
-            for identity, grade in game.expedition_candidates().items()
+            (RARITY_ORDER.index(grade), not shiny,
+             f"{self._expedition_name(sid, shiny)} · {tr_rarity(grade)}", (sid, shiny))
+            for (sid, shiny), grade in game.expedition_candidates().items()
         )
         for key, card in self._expedition_cards.items():
             destination = EXPEDITION_DESTINATIONS[key]
@@ -1148,10 +1233,10 @@ class MainWindow(tk.Toplevel):
                                           bonus=destination.shiny_bonus))
             trip = game.expeditions.get(key)
             pending = game.expedition_reward_pending(key)
-            card.show_traveler(self.app, (trip.species_id, trip.shiny) if trip else None)
+            card.scene.show_traveler(self.app, (trip.species_id, trip.shiny) if trip else None)
             minimum = RARITY_ORDER.index(destination.rarity)
             options = [] if trip or pending else [
-                (identity, label) for label, identity, grade in roster if grade >= minimum
+                (identity, label) for grade, _, label, identity in roster if grade >= minimum
             ]
             card.set_options(options, trip is not None, pending)
 
@@ -1165,6 +1250,7 @@ class MainWindow(tk.Toplevel):
         for key, card in self._expedition_cards.items():
             trip = game.expeditions.get(key)
             report = game.expedition_returns.get(key)
+            card.scene.set_paused(self.app.office_paused)
             status = ""
             if trip:
                 mode = "paused" if self.app.office_paused else "active"
