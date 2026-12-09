@@ -239,7 +239,7 @@ class Game:
         self.expeditions: dict[str, Expedition] = {}
         self.expedition_returns: dict[str, ExpeditionReturn] = {}
         self.expedition_history: list[tuple[str, ExpeditionReturn]] = []
-        self.expedition_cooldowns: dict[int, float] = {}
+        self.expedition_cooldowns: dict[tuple[int, bool], float] = {}
 
     # ---- persistence -----------------------------------------------
 
@@ -349,6 +349,12 @@ class Game:
                 self._write_save()
 
     def _write_save(self) -> None:
+        variant_cooldowns: dict[str, dict[int, float]] = {"normal": {}, "shiny": {}}
+        legacy_cooldowns: dict[int, float] = {}
+        for (sid, shiny), until in self.expedition_cooldowns.items():
+            variant_cooldowns["shiny" if shiny else "normal"][sid] = until
+            # Older builds using the same save read a single deadline per species.
+            legacy_cooldowns[sid] = max(until, legacy_cooldowns.get(sid, 0))
         payload = {
             "companion": self.companion.to_dict(),
             "pokedex": self.pokedex,
@@ -375,7 +381,8 @@ class Game:
                                            for key, report in self.expedition_returns.items()},
                        expedition_history=[{"destination": key, **asdict(report)}
                                            for key, report in self.expedition_history],
-                       expedition_cooldowns=self.expedition_cooldowns,
+                       expedition_cooldowns=legacy_cooldowns,
+                       expedition_variant_cooldowns=variant_cooldowns,
                        gift_wait_seconds=self.gift_wait_seconds,
                        gift_elapsed_seconds=self.gift_elapsed_seconds,
                        pending_gift=self.pending_gift,
@@ -532,15 +539,6 @@ class Game:
         self.expeditions = {}
         self.expedition_returns = {}
         self.expedition_history = []
-        self.expedition_cooldowns = {}
-        stored_cooldowns = data.get("expedition_cooldowns")
-        now = time()
-        if isinstance(stored_cooldowns, dict):
-            self.expedition_cooldowns = {
-                sid: until for sid in self.graduated[False] | self.graduated[True]
-                if sid in self.dex.species and type(until := stored_cooldowns.get(str(sid))) in (int, float)
-                and now < until < float("inf")
-            }
         busy = set()
         trips = data.get("expeditions")
         returns = data.get("expedition_returns")
@@ -560,16 +558,50 @@ class Game:
         if not isinstance(history, list):
             # Older releases only kept the last result at each destination.
             self.expedition_history = list(self.expedition_returns.items())
+        else:
+            for record in history:
+                key = record.get("destination") if isinstance(record, dict) else None
+                if not isinstance(key, str) or key not in EXPEDITION_DESTINATIONS:
+                    continue
+                report = self._saved_expedition_return(key, record)
+                if report is not None:
+                    self.expedition_history.append((key, report))
+                    if len(self.expedition_history) == EXPEDITION_HISTORY_LIMIT:
+                        break
+        self._load_expedition_cooldowns(data)
+
+    def _load_expedition_cooldowns(self, data: dict) -> None:
+        self.expedition_cooldowns = {}
+        now = time()
+        stored = data.get("expedition_variant_cooldowns")
+        if isinstance(stored, dict):
+            for shiny, key in ((False, "normal"), (True, "shiny")):
+                deadlines = stored.get(key)
+                if not isinstance(deadlines, dict):
+                    continue
+                for sid in self.graduated[shiny] & self.dex.species.keys():
+                    until = deadlines.get(str(sid))
+                    if type(until) in (int, float) and now < until < float("inf"):
+                        self.expedition_cooldowns[sid, shiny] = until
             return
-        for record in history:
-            key = record.get("destination") if isinstance(record, dict) else None
-            if not isinstance(key, str) or key not in EXPEDITION_DESTINATIONS:
+
+        legacy = data.get("expedition_cooldowns")
+        if not isinstance(legacy, dict):
+            return
+        reports = (*self.expedition_returns.values(), *(report for _, report in self.expedition_history))
+        known_returns = {
+            (report.species_id, report.shiny, report.returned_at + EXPEDITION_COOLDOWN_SECONDS)
+            for report in reports if report.returned_at is not None
+        }
+        for sid in (self.graduated[False] | self.graduated[True]) & self.dex.species.keys():
+            until = legacy.get(str(sid))
+            if type(until) not in (int, float) or not now < until < float("inf"):
                 continue
-            report = self._saved_expedition_return(key, record)
-            if report is not None:
-                self.expedition_history.append((key, report))
-                if len(self.expedition_history) == EXPEDITION_HISTORY_LIMIT:
-                    break
+            variants = [shiny for shiny in (False, True) if sid in self.graduated[shiny]]
+            returned = [shiny for shiny in variants if (sid, shiny, until) in known_returns]
+            # When no matching return survives, retain the old deadline for the known graduates.
+            for shiny in returned or variants:
+                self.expedition_cooldowns[sid, shiny] = until
 
     def _saved_expedition_identity(self, record) -> tuple[int, bool] | None:
         if not isinstance(record, dict):
@@ -597,14 +629,14 @@ class Game:
 
     def expedition_candidates(self) -> dict[tuple[int, bool], str]:
         """Map each available graduate to its original growth rarity."""
-        blocked = {trip.species_id for trip in self.expeditions.values()} | self.expedition_resting_species()
+        blocked = {(trip.species_id, trip.shiny) for trip in self.expeditions.values()} | self.expedition_resting()
         records = {(record.get("final"), bool(record.get("shiny"))): record.get("rarity")
                    for record in reversed(self.catch_log) if type(record.get("final")) is int}
         candidates = {}
         for shiny, ids in self.graduated.items():
             for sid in ids:
                 identity = (sid, shiny)
-                if sid in blocked or sid not in self.dex.species:
+                if identity in blocked or sid not in self.dex.species:
                     continue
                 grade = records.get(identity)
                 if grade not in RARITY_ORDER:
@@ -615,12 +647,12 @@ class Game:
                 candidates[identity] = grade
         return candidates
 
-    def expedition_resting_species(self) -> set[int]:
+    def expedition_resting(self) -> set[tuple[int, bool]]:
         now = time()
-        return {sid for sid, until in self.expedition_cooldowns.items() if until > now}
+        return {identity for identity, until in self.expedition_cooldowns.items() if until > now}
 
-    def expedition_rest_remaining(self, sid: int) -> float:
-        return max(0.0, self.expedition_cooldowns.get(sid, 0) - time())
+    def expedition_rest_remaining(self, sid: int, shiny: bool) -> float:
+        return max(0.0, self.expedition_cooldowns.get((sid, shiny), 0) - time())
 
     def expedition_remaining(self, key: str) -> float:
         return max(0.0, self.expeditions[key].finish_at - self._office_active_seconds)
@@ -671,8 +703,9 @@ class Game:
             report = ExpeditionReturn(trip.species_id, trip.shiny, points, returned_at=now, claimed=False)
             self.expedition_returns[key] = report
             self.expedition_history.insert(0, (key, report))
-            self.expedition_cooldowns[trip.species_id] = max(
-                now + EXPEDITION_COOLDOWN_SECONDS, self.expedition_cooldowns.get(trip.species_id, 0),
+            identity = trip.species_id, trip.shiny
+            self.expedition_cooldowns[identity] = max(
+                now + EXPEDITION_COOLDOWN_SECONDS, self.expedition_cooldowns.get(identity, 0),
             )
             del self.expeditions[key]
             name = self.dex.species[trip.species_id].name(lang())
@@ -681,7 +714,7 @@ class Game:
             messages.append(ExpeditionReturnNotice(t("expedition.return", name=name, points=points)))
         if messages:
             del self.expedition_history[EXPEDITION_HISTORY_LIMIT:]
-            self.expedition_cooldowns = {sid: until for sid, until in self.expedition_cooldowns.items()
+            self.expedition_cooldowns = {identity: until for identity, until in self.expedition_cooldowns.items()
                                          if until > now}
         return messages
 

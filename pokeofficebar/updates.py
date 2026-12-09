@@ -15,7 +15,8 @@ import requests
 
 from . import __version__
 
-RELEASES_PAGE = "https://github.com/Jukko96/PokeOfficeBar/releases"
+REPOSITORY_URL = "https://github.com/Jukko96/PokeOfficeBar"
+RELEASES_PAGE = f"{REPOSITORY_URL}/releases"
 RELEASE_API = "https://api.github.com/repos/Jukko96/PokeOfficeBar/releases/latest"
 ASSET_NAME = "PokeOfficeBar.exe"
 UPDATE_CHECK_INTERVAL = 6 * 60 * 60
