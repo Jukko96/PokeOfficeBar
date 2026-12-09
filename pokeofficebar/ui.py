@@ -29,7 +29,7 @@ from .game import (
     EggPurchaseNotice, RARITY_ORDER, MAX_SHINY_CHARMS, MAX_SOOTHE_BELLS,
 )
 from .i18n import nature as tr_nature, rarity as tr_rarity, set_lang, t
-from .updates import RELEASES_PAGE
+from .updates import RELEASES_PAGE, REPOSITORY_URL
 
 BG = "#16171d"
 PANEL = "#1e2028"
@@ -49,6 +49,7 @@ RARITY_COLOR = {
 
 DEX_COLS, DEX_ROWS = 4, 6
 DEX_PER_PAGE = DEX_COLS * DEX_ROWS      # 24, matching the original
+CATCH_LOG_PER_PAGE = 12
 DEX_SPRITE = 52
 LOG_SPRITE = 44
 ITEM_ICON = 34
@@ -552,26 +553,20 @@ class ExpeditionCard(tk.Frame):
 
 
 class ExpeditionRestRow(tk.Frame):
-    def __init__(self, master, app, sid: int, variants: tuple[bool, ...], until: float):
+    def __init__(self, master, app, sid: int, shiny: bool, until: float):
         bg = "#23262f"
         super().__init__(master, bg=bg)
         portraits = tk.Frame(self, bg=bg)
         portraits.pack(side="left", padx=(8, 10), pady=8)
-        self.portraits = []
-        for shiny in variants:
-            sprite = app.still(sid, shiny, 40)
-            if sprite is not None:
-                photo = ImageTk.PhotoImage(sprite, master=self)
-                self.portraits.append(photo)
-                tk.Label(portraits, image=photo, bg=bg, borderwidth=0).pack(side="left")
+        sprite = app.still(sid, shiny, 40)
+        if sprite is not None:
+            self.portrait = ImageTk.PhotoImage(sprite, master=self)
+            tk.Label(portraits, image=self.portrait, bg=bg, borderwidth=0).pack(side="left")
 
         body = tk.Frame(self, bg=bg)
         body.pack(side="left", fill="x", expand=True, padx=(0, 8), pady=6)
-        name = app.dex.species[sid].name(app.config.language)
-        if len(variants) == 2:
-            name = t("expedition.rest_both", name=name)
-        elif variants == (True,):
-            name = t("expedition.shiny_name", name=name)
+        name_key = "expedition.shiny_name" if shiny else "expedition.normal_name"
+        name = t(name_key, name=app.dex.species[sid].name(app.config.language))
         self.name = tk.Label(body, text=name, anchor="w", bg=bg, fg=FG, font=("Segoe UI", 10, "bold"))
         self.name.pack(fill="x")
         self.left = tk.Label(body, anchor="w", bg=bg, fg=ACCENT, font=("Segoe UI", 9))
@@ -700,6 +695,8 @@ class MainWindow(tk.Toplevel):
         self._dex_view = "dex"
         self._dex_page = 0
         self._dex_rarity: str | None = None
+        self._log_page = 0
+        self._log_rarity: str | None = None
         self._incense_status = None
         self._egg_dialog = None
         self._sale_dialog: ItemSaleDialog | None = None
@@ -828,7 +825,14 @@ class MainWindow(tk.Toplevel):
         self._patch_heading.pack(fill="x", padx=12, pady=(9, 4))
         self._patch_text = tk.Label(card, bg="#2a2d38", fg=FG, font=("Segoe UI", 9),
                                     anchor="w", justify="left", wraplength=360)
-        self._patch_text.pack(fill="x", padx=12, pady=(0, 9))
+        self._patch_text.pack(fill="x", padx=12, pady=(0, 5))
+        self._patch_repository = tk.Button(
+            card, command=lambda: webbrowser.open(REPOSITORY_URL),
+            bg="#2a2d38", fg=ACCENT, activebackground="#2a2d38", activeforeground=FG,
+            highlightbackground="#2a2d38", relief="flat", borderwidth=0, padx=0,
+            cursor="hand2", font=("Segoe UI", 9, "underline"),
+        )
+        self._patch_repository.pack(anchor="w", padx=12, pady=(0, 9))
         card.bind("<Configure>", lambda event: self._patch_text.configure(wraplength=max(1, event.width - 24)))
         self._render_patch_notes()
 
@@ -836,6 +840,7 @@ class MainWindow(tk.Toplevel):
         self._patch_heading.configure(text=f"{t('patch_notes.title')} · v{__version__}")
         text = "\n".join(f"• {line}" for line in self._patch_notes) or t("patch_notes.empty")
         self._patch_text.configure(text=text)
+        self._patch_repository.configure(text=t("patch_notes.repository"))
 
     # ---- settings --------------------------------------------------
 
@@ -1223,7 +1228,7 @@ class MainWindow(tk.Toplevel):
         self._expedition_tabs.tab(self._expedition_destinations, text=t("expedition.destinations"))
         self._expedition_tabs.tab(self._expedition_history_tab, text=t("expedition.history"))
         game = self.app.game
-        self._expedition_cooling = game.expedition_resting_species()
+        self._expedition_cooling = game.expedition_resting()
         roster = sorted(
             (RARITY_ORDER.index(grade), not shiny,
              f"{self._expedition_name(sid, shiny)} · {tr_rarity(grade)}", (sid, shiny))
@@ -1246,7 +1251,7 @@ class MainWindow(tk.Toplevel):
 
     def _refresh_expedition_status(self) -> None:
         game = self.app.game
-        resting = game.expedition_resting_species()
+        resting = game.expedition_resting()
         if resting != self._expedition_cooling:
             self._refresh_expeditions()
         self._refresh_expedition_rest(resting)
@@ -1264,22 +1269,18 @@ class MainWindow(tk.Toplevel):
                 key_for_status = "expedition.last" if report.claimed else "expedition.last_pending"
                 status = t(key_for_status, points=report.points,
                            name=self._expedition_name(report.species_id, report.shiny))
-                remaining = game.expedition_rest_remaining(report.species_id)
+                remaining = game.expedition_rest_remaining(report.species_id, report.shiny)
                 if remaining:
                     status += "\n" + t("expedition.rest", left=_rest_duration(remaining))
             card.status.configure(text=status)
 
-    def _refresh_expedition_rest(self, resting: set[int]) -> None:
+    def _refresh_expedition_rest(self, resting: set[tuple[int, bool]]) -> None:
         tabs = self._expedition_tabs
         tabs.tab(self._expedition_rest_tab, text=t("expedition.resting", count=len(resting)))
         if tabs.select() != str(self._expedition_rest_tab):
             return
         game = self.app.game
-        roster = sorted(
-            (game.expedition_cooldowns[sid], sid, tuple(shiny for shiny in (False, True)
-                                                      if sid in game.graduated[shiny]))
-            for sid in resting
-        )
+        roster = sorted((game.expedition_cooldowns[identity], identity) for identity in resting)
         snapshot = self.app.config.language, roster
         if snapshot != self._expedition_rest_snapshot:
             content = self._expedition_rest_content
@@ -1288,14 +1289,15 @@ class MainWindow(tk.Toplevel):
             if not roster:
                 tk.Label(content, text=t("expedition.rest_empty"), bg=PANEL, fg=MUTED,
                          font=("Segoe UI", 9)).pack(pady=16)
-            for until, sid, variants in roster:
-                row = ExpeditionRestRow(content, self.app, sid, variants, until)
+            for until, identity in roster:
+                sid, shiny = identity
+                row = ExpeditionRestRow(content, self.app, sid, shiny, until)
                 row.pack(fill="x", padx=(0, 4), pady=3)
-                self._expedition_rest_rows[sid] = row
+                self._expedition_rest_rows[identity] = row
             self._expedition_rest_snapshot = snapshot
 
-        for sid, row in self._expedition_rest_rows.items():
-            row.update_time(game.expedition_rest_remaining(sid))
+        for (sid, shiny), row in self._expedition_rest_rows.items():
+            row.update_time(game.expedition_rest_remaining(sid, shiny))
 
     def _send_expedition(self, key: str, identity: tuple[int, bool] | None) -> None:
         if identity is None:
@@ -1368,8 +1370,9 @@ class MainWindow(tk.Toplevel):
             tk.Label(box, text="…", bg=bg, fg=MUTED).place(relx=0.5, rely=0.5, anchor="center")
             return box
         photo = ImageTk.PhotoImage(img)
-        self._images.append(photo)          # Tk does not own PhotoImage refs
-        return tk.Label(parent, image=photo, bg=bg, bd=0, highlightthickness=0)
+        label = tk.Label(parent, image=photo, bg=bg, bd=0, highlightthickness=0)
+        label.photo = photo  # Keep the image alive for the lifetime of this label.
+        return label
 
     def _icon_label(self, parent, item_key, size, bg):
         img = self.app.item_image(item_key, size)
@@ -1419,15 +1422,6 @@ class MainWindow(tk.Toplevel):
         canvas.bind("<Destroy>", release_wheel)
         return inner
 
-    def _rarity_chips(self, parent, counts) -> None:
-        row = tk.Frame(parent, bg=PANEL)
-        row.pack(fill="x", pady=(6, 10))
-        for key in reversed(RARITY_ORDER):
-            tk.Label(row, text="\u25cf", bg=PANEL, fg=RARITY_COLOR[key],
-                     font=("Segoe UI", 8)).pack(side="left")
-            tk.Label(row, text=f"{tr_rarity(key)} {counts.get(key, 0)}", bg=PANEL,
-                     fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(2, 12))
-
     # ---- pokedex ---------------------------------------------------
 
     @_game_view
@@ -1465,17 +1459,24 @@ class MainWindow(tk.Toplevel):
             self._dex_page = 0
             self._render_pokedex()
 
-    def _dex_filters(self, parent, counts: dict[str, int]) -> None:
+    def _set_log_rarity(self, rarity: str | None) -> None:
+        if self._log_rarity != rarity:
+            self._log_rarity = rarity
+            self._log_page = 0
+            self._render_pokedex()
+
+    def _rarity_filters(self, parent, counts: dict[str, int], selected_rarity: str | None,
+                        on_select, count_key: str) -> None:
         row = tk.Frame(parent, bg=PANEL)
         row.pack(fill="x", pady=(6, 10))
         for column in range(3):
             row.columnconfigure(column, weight=1, uniform="rarity")
         for i, rarity in enumerate((None, *RARITY_ORDER)):
-            selected = self._dex_rarity == rarity
+            selected = selected_rarity == rarity
             label = t("dex.filter.all") if rarity is None else tr_rarity(rarity)
             count = sum(counts.values()) if rarity is None else counts.get(rarity, 0)
             tk.Button(
-                row, text=f"{label} {count}", command=lambda key=rarity: self._set_dex_rarity(key),
+                row, text=t(count_key, label=label, n=count), command=lambda key=rarity: on_select(key),
                 bg=ACCENT if selected else "#2a2d38",
                 fg="#1a1a1a" if selected else RARITY_COLOR.get(rarity, FG),
                 relief="flat", cursor="hand2", font=("Segoe UI", 9), padx=6, pady=3,
@@ -1493,7 +1494,9 @@ class MainWindow(tk.Toplevel):
 
         tk.Label(parent, text=t("dex.title", n=len(owned)), bg=PANEL, fg=FG,
                  font=("Segoe UI", 11, "bold"), anchor="w").pack(fill="x")
-        self._dex_filters(parent, counts)
+        tk.Label(parent, text=t("dex.count_hint"), bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
+                 anchor="w", justify="left", wraplength=405).pack(fill="x")
+        self._rarity_filters(parent, counts, self._dex_rarity, self._set_dex_rarity, "dex.filter.count")
 
         if owned:
             bar = tk.Frame(parent, bg=PANEL)
@@ -1520,23 +1523,10 @@ class MainWindow(tk.Toplevel):
                      font=("Segoe UI", 9), anchor="w").pack(fill="x")
             return
 
-        pages = (len(filtered) + DEX_PER_PAGE - 1) // DEX_PER_PAGE
+        pages = ceil(len(filtered) / DEX_PER_PAGE)
         self._dex_page = max(0, min(self._dex_page, pages - 1))
         page = filtered[self._dex_page * DEX_PER_PAGE:(self._dex_page + 1) * DEX_PER_PAGE]
-
-        # Pager first and anchored to the bottom, so a short window can never
-        # push it out of reach; the grid then scrolls in whatever space is left.
-        if pages > 1:
-            nav = tk.Frame(parent, bg=PANEL)
-            nav.pack(fill="x", side="bottom", pady=(8, 0))
-            pager = tk.Frame(nav, bg=PANEL)
-            pager.pack(anchor="center")
-            _action(pager, "‹", lambda: self._turn_page(-1),
-                    enabled=self._dex_page > 0).pack(side="left")
-            tk.Label(pager, text=f"{self._dex_page + 1} / {pages}", bg=PANEL,
-                     fg=MUTED, font=("Segoe UI", 9), width=8).pack(side="left")
-            _action(pager, "›", lambda: self._turn_page(1),
-                    enabled=self._dex_page < pages - 1).pack(side="left")
+        self._collection_pager(parent, self._dex_page, pages)
 
         holder = tk.Frame(parent, bg=PANEL)
         holder.pack(fill="both", expand=True)
@@ -1574,8 +1564,24 @@ class MainWindow(tk.Toplevel):
         self.render([])
         self.event_generate("<<PinChanged>>")
 
+    def _collection_pager(self, parent, page: int, pages: int) -> None:
+        if pages <= 1:
+            return
+        # Anchor the pager before packing the scrollable results.
+        nav = tk.Frame(parent, bg=PANEL)
+        nav.pack(fill="x", side="bottom", pady=(8, 0))
+        pager = tk.Frame(nav, bg=PANEL)
+        pager.pack(anchor="center")
+        _action(pager, "‹", lambda: self._turn_page(-1), enabled=page > 0).pack(side="left")
+        tk.Label(pager, text=f"{page + 1} / {pages}", bg=PANEL,
+                 fg=MUTED, font=("Segoe UI", 9), width=8).pack(side="left")
+        _action(pager, "›", lambda: self._turn_page(1), enabled=page < pages - 1).pack(side="left")
+
     def _turn_page(self, delta: int) -> None:
-        self._dex_page += delta
+        if self._dex_view == "log":
+            self._log_page += delta
+        else:
+            self._dex_page += delta
         self._render_pokedex()
 
     # ---- catch log -------------------------------------------------
@@ -1584,28 +1590,41 @@ class MainWindow(tk.Toplevel):
         app, game = self.app, self.app.game
         log = game.catch_log
 
-        counts = {}
+        counts, filtered = {}, []
         for rec in log:
-            r = rec.get("rarity", "Common")
-            counts[r] = counts.get(r, 0) + 1
+            rarity = rec.get("rarity", "Common")
+            counts[rarity] = counts.get(rarity, 0) + 1
+            if self._log_rarity is None or self._log_rarity == rarity:
+                filtered.append(rec)
         tk.Label(parent, text=t("dex.log.title", n=len(log)), bg=PANEL, fg=FG,
                  font=("Segoe UI", 11, "bold"), anchor="w").pack(fill="x")
-        self._rarity_chips(parent, counts)
+        tk.Label(parent, text=t("dex.log.count_hint"), bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
+                 anchor="w", justify="left", wraplength=405).pack(fill="x")
+        self._rarity_filters(parent, counts, self._log_rarity, self._set_log_rarity, "dex.log.rarity_count")
+
+        pages = ceil(len(filtered) / CATCH_LOG_PER_PAGE)
+        self._log_page = max(0, min(self._log_page, pages - 1))
+        start = self._log_page * CATCH_LOG_PER_PAGE
+        self._collection_pager(parent, self._log_page, pages)
 
         holder = tk.Frame(parent, bg=PANEL)
         holder.pack(fill="both", expand=True)
         inner = self._scrollable(holder)
 
         c = game.companion
-        if c.hatched and c.path and not game.collection_complete:
+        show_companion = (self._log_page == 0 and c.hatched and c.path
+                          and self._log_rarity in (None, c.rarity) and not game.collection_complete)
+        if show_companion:
             self._log_row(inner, c.path, c.stage, c.shiny, c.rarity, c.nature,
                           raising=True)
-        for rec in log[:60]:
-            self._log_row(inner, rec.get("line", []), len(rec.get("line", [])) - 1,
+        for rec in filtered[start:start + CATCH_LOG_PER_PAGE]:
+            line = rec.get("line", [])
+            self._log_row(inner, line, len(line) - 1,
                           bool(rec.get("shiny")), rec.get("rarity", "Common"),
                           rec.get("nature", ""), caught_at=rec.get("caught_at", ""))
-        if not log and not (c.hatched and c.path):
-            tk.Label(inner, text=t("dex.log.empty"), bg=PANEL, fg=MUTED,
+        if not filtered and not show_companion:
+            message = "dex.log.empty" if self._log_rarity is None else "dex.log.filter_empty"
+            tk.Label(inner, text=t(message), bg=PANEL, fg=MUTED,
                      font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=6)
 
     def _log_row(self, parent, line, upto, shiny, rarity, nature,
