@@ -19,6 +19,16 @@ Windows에서 일하는 동안 바탕화면의 작은 친구를 키우는 앱입
 
 앱을 열 때와 실행 중 6시간마다 GitHub의 최신 정식 버전을 확인합니다. 절전 중에 확인 시각이 지나면 돌아온 뒤 확인합니다. 새 버전이 있으면 실행 파일을 내려받아 검증한 뒤 자동으로 교체하고 다시 엽니다. 자동 업데이트를 완료하지 못하면 홈의 **다운로드** 버튼으로 릴리스 페이지를 열 수 있습니다. 이전 버전에서 이 기능을 처음 사용하려면 이 버전의 EXE로 한 번 교체해 주세요.
 
+## Windows에서 삭제하기
+
+Windows 자동 시작을 켜면 `%LOCALAPPDATA%\Programs\PokeOfficeBar`에 실행 파일 복사본이 생깁니다. `%LOCALAPPDATA%`는 현재 Windows 계정의 앱 데이터 폴더입니다. `Win + R`을 눌러 아래 경로를 그대로 입력하면 해당 폴더를 열 수 있습니다.
+
+1. PokeOfficeBar **설정**에서 **Windows 로그인 시 자동 시작**의 체크를 해제하고 저장하세요. 다운로드한 EXE를 이미 지웠다면 `%LOCALAPPDATA%\Programs\PokeOfficeBar`에 있는 `PokeOfficeBar.exe`로 앱을 열 수 있습니다.
+2. 작업 표시줄 오른쪽의 PokeOfficeBar 트레이 아이콘을 우클릭하고 **종료**를 선택하세요.
+3. `Win + R`에 `%LOCALAPPDATA%\Programs`를 입력하고, 그 안의 `PokeOfficeBar` 폴더를 삭제하세요. 다운로드한 EXE가 남아 있다면 함께 삭제하세요.
+
+설정까지 지우려면 `%LOCALAPPDATA%\PokeOfficeBar` 폴더를 삭제하세요. **육성 기록과 포인트를 보관하려면 `%LOCALAPPDATA%\PokeTokenBarWin` 폴더를 남겨두세요.** 이 폴더의 `office-save.json`은 기존 PokeTokenBar의 회사원 모드와 공유하는 저장 파일입니다. 이 파일을 삭제하면 두 앱에서 해당 육성 기록과 포인트를 잃습니다.
+
 ## 패치 노트
 
 ### v0.1.11
